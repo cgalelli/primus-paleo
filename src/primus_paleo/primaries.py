@@ -33,6 +33,8 @@ import re
 
 import numpy as np
 
+from scipy.special import erfc
+
 from ._core import SECONDS_PER_YEAR, fragment_za
 
 __all__ = ['list_flux_models', 'register_flux_model']
@@ -299,6 +301,64 @@ def egal_boost(E_gev, t_yr, boost=1.0, cutoff_rigidity_gv=2e9, duration_yr=1e5, 
     f_t = 1.0 if t_yr <= duration_yr else float(np.exp(-(t_yr - duration_yr) / decay_time_yr))
     return {name: boost * f_t * a * 1e-4 * E ** (-gamma - 1.0) * np.exp(-E / (Z * cutoff_rigidity_gv))
             for name, (a, gamma, Z) in _H3A_POP3.items()}
+
+@register_flux_model("microquasar", time_grid={'t_min_yr': 10.0, 't_max_yr': 5e5, 'n_times': 250})
+def microquasar_flux(E_gev, t_yr, distance_pc, e_cut_gev=1e6, d0_cm2_s=2e28,
+                      delta=1.0 / 3.0):
+    species = {
+        "H":  {"A": 1, "Z": 1,  "f": 0.35},
+        "He4": {"A": 4, "Z": 2,  "f": 0.35},
+        "C":  {"A": 12, "Z": 6,  "f": 0.12},
+        "Si": {"A": 28, "Z": 14, "f": 0.08},
+        "Fe": {"A": 56, "Z": 26, "f": 0.10}
+    }
+
+    eta = 0.1       # paper kaci
+    E0 = 1.0        # GeV (m_p*c^2) (paper kaci)
+
+    if t_yr <= 10**5 and t_yr > 0:
+        L0 = (10**39.5)*624.15     # erg*conversion_GeV/s (paper kaci)
+    else:
+        L0 = 0
+
+    weights_f_Z = {
+        name: data["f"] * data["Z"]**(-delta)
+        for name, data in species.items()
+    }
+
+    cost_norm = sum(weights_f_Z.values())
+    sum_weights = 0
+
+    for name, val in weights_f_Z.items():
+        data = species[name]
+        denom = (val/cost_norm)*np.log(data["Z"]*e_cut_gev/(E0*data["A"]))
+        sum_weights += denom
+
+    K_tot = eta*L0/sum_weights
+    N_A = {}
+
+    for name, val in weights_f_Z.items():
+        data = species[name]
+        N_A[name] = K_tot*(val/cost_norm)*E_gev**(-2)*np.exp(-E_gev/(e_cut_gev*data["Z"]))
+
+    distance_cm = distance_pc*CM_PER_PC # parsec*conversion_cm
+    t_exp_tot = 10**5*SECONDS_PER_YEAR # anni*conversion_s
+    E_norm = 1.0 # GeV
+    cost_flux = SPEED_OF_LIGHT_CM_S/(4*np.pi)
+    func_A = {}  # cm^(-3)*GeV^(-1)
+
+    for name, val in species.items():
+        data = species[name]
+        func_A[name] = N_A[name]*erfc(distance_cm/np.sqrt(4*t_exp_tot*d0_cm2_s*(E_gev/(data["Z"]*E_norm))**delta))/(4*np.pi*distance_cm*d0_cm2_s*(E_gev/(data["Z"]*E_norm))**delta)
+
+    return {
+        "H" : cost_flux*func_A["H"],
+        "He4" : cost_flux*func_A["He4"],
+        "C" : cost_flux*func_A["C"],
+        "Si" : cost_flux*func_A["Si"],
+        "Fe" : cost_flux*func_A["Fe"]
+    }
+
 
 
 # --- Tabulated fluxes -------------------------------------------------------------------------------------------------
