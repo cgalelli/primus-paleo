@@ -353,9 +353,9 @@ def microquasar_flux(E_gev, t_yr, distance_pc, e_cut_gev=1e6, d0_cm2_s=2e28,
 
     return {
         "H" : cost_flux*func_A["H"],
-        "He4" : cost_flux*func_A["He4"],
-        "C" : cost_flux*func_A["C"],
-        "Si" : cost_flux*func_A["Si"],
+        "He" : cost_flux*func_A["He4"],
+        "CNO" : cost_flux*func_A["C"],
+        "MgAlSi" : cost_flux*func_A["Si"],
         "Fe" : cost_flux*func_A["Fe"]
     }
 
