@@ -407,16 +407,27 @@ def _flux_times(flux_history, t_lo, t_hi, n_times):
 
 def _draw_flux(ax, flux_history, species, energies_gev, t_lo, t_hi, offset, relative, n_times):
     """Flux of one species at a few energies against time on ax, x = flux time + offset (0 for the flux timeline,
-    total_age_kyr for a detector's local time); excursions shaded, event starts dotted. Called by plot_flux_history
-    and plot_exposure_timeline. Linear y for the flux / baseline, log for the flux."""
+    total_age_kyr for a detector's local time); excursions given by the user shaded, event starts dotted, and, when
+    the cutoff changes over [t_lo, t_hi] (excursions, the site's cutoff history), the cutoff in force on a second y
+    axis (FluxHistory.cutoff; the record before rounding, faint, where FluxHistory.cutoff_history has one). Relative
+    fluxes are divided by today's measured flux (measured_baseline: 1 at the present with pinned events). Called by
+    plot_flux_history and plot_exposure_timeline. Linear y for the flux / today's, log for the flux.
+
+    Returns:
+        Axes or None: The cutoff axis (twin of ax), None if the cutoff is constant over the range.
+    """
     t = _flux_times(flux_history, t_lo, t_hi, n_times)
+    edges = [e[k] for e in flux_history.excursions for k in ('start_time_kyr', 'end_time_kyr')]
+    edges = np.array([x for x in edges if t_lo <= x <= t_hi])
+    t = np.unique(np.concatenate([t, edges - 1e-6, edges])) if edges.size else t
     energies = np.atleast_1d(np.asarray(energies_gev, dtype=float))
     flux = flux_history.get_map(species, t, energies)[2]
     if relative:
-        flux = flux / flux_history.baseline.flux(species, energies)[None, :]
+        flux = flux / flux_history.measured_baseline.flux(species, energies)[None, :]
     for i, e in enumerate(energies):
         ax.plot(t + offset, flux[:, i], color=f'C{i}', linewidth=1.4, label=f'{species}, {e:g} GeV')
-    for k, exc in enumerate(flux_history.excursions):
+    given = [exc for exc in flux_history.excursions if exc.get('source') is None]
+    for k, exc in enumerate(given):
         ax.axvspan(exc['start_time_kyr'] + offset, exc['end_time_kyr'] + offset, color='grey', alpha=0.25,
                    linewidth=0, label='excursion' if k == 0 else None)
     for event in flux_history.events:
@@ -426,7 +437,24 @@ def _draw_flux(ax, flux_history, species, energies_gev, t_lo, t_hi, offset, rela
                         xycoords=('data', 'axes fraction'), xytext=(3, -12), textcoords='offset points',
                         fontsize='x-small')
     ax.set_yscale('linear' if relative else 'log')
-    ax.set_ylabel(f'{species} flux / baseline' if relative else f'{species} flux [cm$^{{-2}}$ s$^{{-1}}$ GeV$^{{-1}}$]')
+    ax.set_ylabel(f"{species} flux / today's" if relative else
+                  f'{species} flux [cm$^{{-2}}$ s$^{{-1}}$ GeV$^{{-1}}$]')
+    cutoff = flux_history.cutoff(t)
+    if np.ptp(cutoff) == 0:
+        return None
+    grey = '0.4'
+    twin = ax.twinx()
+    record = getattr(flux_history, 'cutoff_history', None)
+    if record is not None:
+        t_rec = -record['age_kyr']
+        keep = (t_rec >= t_lo) & (t_rec <= t_hi)
+        twin.plot(t_rec[keep] + offset, record['rc_gv'][keep], color=grey, linewidth=0.5, alpha=0.5)
+    twin.plot(t + offset, cutoff, color=grey, linewidth=0.9, drawstyle='steps-post', label='cutoff in force')
+    twin.set_ylabel('Vertical cutoff [GV]', color=grey)
+    twin.tick_params(axis='y', colors=grey)
+    twin.spines['right'].set_visible(True)
+    twin.set_ylim(0., None)
+    return twin
 
 
 def plot_flux_history(flux_history, species='mu-', energies_gev=(1., 10., 100.), t_range_kyr=None, relative=True,

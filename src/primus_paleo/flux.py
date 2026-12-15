@@ -5,7 +5,9 @@
 Timeline. FluxHistory works in absolute time [kyr]: 0 is the present, negative values the past (Paleodetector maps
 its local time, 0 = start of exposure, onto it). A baseline holds at all times; an event (a supernova, a boost)
 adds, from its start_time_kyr on, the flux of a transient template, whose own time axis t_since_yr is the time since
-the event in years; a geomagnetic excursion swaps the cutoff of the baseline and events over [start, end).
+the event in years; a geomagnetic excursion swaps the cutoff of the baseline and events over [start, end). Given the
+site's coordinates, the cutoff over the last 100 kyr follows the record of Gao et al. 2022 (GAO_CUTOFF_HISTORY),
+entered as excursions.
 
 Specs. A template is described by a spec dict of one of three kinds (details in primaries):
   * 'Baseline' (default, {} = Hillas-Gaisser H3a): a steady crflux model, or a steady analytical / tabulated flux;
@@ -38,7 +40,8 @@ Caching (_cached). Templates and response matrices are kept in memory for the se
 <template_dir>/Response_*.npz, and templates of the 'direct' solver (or all of them, with SAVE_RESPONSE_TEMPLATES) to
 <template_dir>/<name>.npz (default config.flux_template_dir()).
 
-Layout: settings; MCEq runs; response matrix; low-energy extension; building a template; FluxTemplate; FluxHistory.
+Layout: settings; MCEq runs; response matrix; low-energy extension; geomagnetic cutoff history; building a
+template; FluxTemplate; FluxHistory.
 """
 
 import os
@@ -52,7 +55,7 @@ from ._core import log_interp1d
 from .primaries import (PrimaryFlux, _SourceAsCrflux, _primary_source, nucleon_spectra, primary_spectrum_spec,
                         total_nucleus_flux)
 
-__all__ = ['FluxHistory', 'FluxTemplate', 'MCEQ_SPECIES']
+__all__ = ['FluxHistory', 'FluxTemplate', 'MCEQ_SPECIES', 'site_cutoff_history', 'cutoff_staircase']
 
 
 # --- Settings: zenith quadrature, species, solvers ------------------------------------------------------------------
@@ -711,6 +714,156 @@ def _zenith_shapes(e_grid, intensities, weights, cos_zenith, e_ext):
     return shapes
 
 
+# --- Geomagnetic cutoff history ---------------------------------------------------------------------------------------
+
+# The site's cutoff over the last 100 kyr (FluxHistory(gao_cutoff_history=True), the default when the site's
+# coordinates are given): the effective vertical cutoff rigidity Rc100k of Gao, Korte, Panovska, Rong & Wei 2022
+# (J. Space Weather Space Clim. 12, doi:10.1051/swsc/2022027; data EarthRef ERDA 2521), traced with the Smart et al.
+# (2000) program through the field models CALS10k.2 (0-9.95 ka), GGF100k (9.95-17.55, 67.85-100 ka), GGFSS70
+# (17.55-32.65, 49.95-67.85 ka) and LSMOD.2 (32.65-49.95 ka), non-dipole parts included; 5 x 5 deg grid, 50-yr steps
+# after 10 ka and 200-yr steps before. Ages are ka BP (before 1950), taken as kyr before the present. The file
+# (Rc100k_v1.txt as distributed) lives in config.flux_template_dir(). The grid is interpolated bilinearly to the
+# site (the spread of the four cells is kept in FluxHistory.cutoff_history) and enters the history as excursions
+# (cutoff_staircase): the cutoff rounded to step_gv (so each template is built once per cutoff value), runs shorter
+# than min_duration_kyr merged into the neighbour with the closer cutoff, except in the last keep_recent_kyr (where the
+# cutoff can change fast: at Rising Star it falls from ~13 to 7.6 GV over the last ~300 yr, the South Atlantic Anomaly),
+# runs at the site cutoff left out. Before 100 ka the cutoff is the site's (no record yet). At Rising Star (26 S,
+# 27.7 E): 0.4 kyr and 0.5 GV give 108 windows with 26 cutoff values, median |Rc - staircase| 0.27 GV.
+GAO_CUTOFF_HISTORY = {'file': 'Rc100k_v1.txt', 'step_gv': 0.5, 'min_duration_kyr': 0.4, 'keep_recent_kyr': 0.5}
+GAO_GRID_LAT_DEG = np.arange(-85., 86., 5.)
+GAO_GRID_LON_DEG = np.arange(0., 361., 5.)
+_CUTOFF_GRID_CACHE = {}
+_PRINTED = set()
+
+
+def _print_once(message):
+    """Prints a message once per session (FluxHistory's warnings)."""
+    if message not in _PRINTED:
+        _PRINTED.add(message)
+        print(message)
+
+
+def gao_cutoff_grid(path=None):
+    """The Rc100k grid of Gao et al. 2022 (see GAO_CUTOFF_HISTORY), read once per session: blocks of a line
+    'Time= ... = <age> (ka BP)' followed by a 35 x 73 table (latitude -85..85, longitude 0..360, 5 deg steps).
+
+    Args:
+        path (str, optional): The file. Defaults to None: <config.flux_template_dir()>/GAO_CUTOFF_HISTORY['file'].
+
+    Returns:
+        tuple: (age_kyr increasing from 0, rc_gv of shape (n_age, 35, 73)).
+
+    Raises:
+        FileNotFoundError: If the file is missing.
+    """
+    path = os.path.join(config.flux_template_dir(), GAO_CUTOFF_HISTORY['file']) if path is None else path
+    path = os.path.abspath(path)
+    if path in _CUTOFF_GRID_CACHE:
+        return _CUTOFF_GRID_CACHE[path]
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"No cutoff history file {path}: download Rc100k_v1.txt (Gao et al. 2022, EarthRef "
+                                "ERDA 2521, https://earthref.org/ERDA/2521/) into config.flux_template_dir(), or give "
+                                "FluxHistory gao_cutoff_history=False.")
+    ages, grids = [], []
+    with open(path) as f:
+        next(f)
+        for line in f:
+            if line.startswith("Time="):
+                ages.append(float(line.split("=")[-1].split("(")[0]))
+                grids.append([])
+            elif line.strip():
+                grids[-1].append([float(x) for x in line.split()])
+    rc = np.array(grids, dtype=float)
+    expected = (len(ages), GAO_GRID_LAT_DEG.size, GAO_GRID_LON_DEG.size)
+    if rc.shape != expected:
+        raise ValueError(f"{path}: grid of shape {rc.shape}, expected {expected}.")
+    order = np.argsort(ages)
+    _CUTOFF_GRID_CACHE[path] = (np.asarray(ages)[order], rc[order])
+    return _CUTOFF_GRID_CACHE[path]
+
+
+def site_cutoff_history(latitude_deg, longitude_deg, path=None):
+    """The site's cutoff over the last 100 kyr from gao_cutoff_grid, interpolated bilinearly.
+
+    Args:
+        latitude_deg (float): Geographic latitude [deg], -85 to 85.
+        longitude_deg (float): Geographic longitude [deg], east positive (any range).
+        path (str, optional): See gao_cutoff_grid.
+
+    Returns:
+        dict: 'age_kyr' (increasing from 0), 'rc_gv' (the site), 'cells' {(lat, lon): rc_gv} of the four surrounding
+        grid cells (their spread is the interpolation's uncertainty).
+
+    Raises:
+        ValueError: If the latitude is outside the grid.
+    """
+    ages, rc = gao_cutoff_grid(path)
+    lat, lon = GAO_GRID_LAT_DEG, GAO_GRID_LON_DEG
+    if not lat[0] <= latitude_deg <= lat[-1]:
+        raise ValueError(f"latitude {latitude_deg} deg is outside the cutoff grid ({lat[0]:g} to {lat[-1]:g}).")
+    lon_deg = float(longitude_deg) % 360.
+    i = min(int(np.searchsorted(lat, latitude_deg, side='right')) - 1, lat.size - 2)
+    j = min(int(np.searchsorted(lon, lon_deg, side='right')) - 1, lon.size - 2)
+    fy, fx = (latitude_deg - lat[i]) / (lat[i + 1] - lat[i]), (lon_deg - lon[j]) / (lon[j + 1] - lon[j])
+    site = ((1 - fy) * (1 - fx) * rc[:, i, j] + (1 - fy) * fx * rc[:, i, j + 1]
+            + fy * (1 - fx) * rc[:, i + 1, j] + fy * fx * rc[:, i + 1, j + 1])
+    cells = {(lat[a], lon[b] % 360.): rc[:, a, b] for a in (i, i + 1) for b in (j, j + 1)}
+    return {'age_kyr': ages, 'rc_gv': site, 'cells': cells}
+
+
+def cutoff_staircase(age_kyr, rc_gv, site_cutoff_gv, max_age_kyr=None, step_gv=None, min_duration_kyr=None,
+                     keep_recent_kyr=None, label="Rc"):
+    """A cutoff history as excursions (see GAO_CUTOFF_HISTORY): each sample holds over the cell between the midpoints
+    to its neighbours (0 and max_age_kyr at the ends), the cutoff rounded to step_gv, equal runs merged, runs shorter
+    than min_duration_kyr (and older than keep_recent_kyr) merged into the neighbour with the closer cutoff, runs at
+    the rounded site cutoff left out. Called by FluxHistory.__init__; usable on any (age, cutoff) record.
+
+    Args:
+        age_kyr, rc_gv (array_like): The record, ages in kyr before the present.
+        site_cutoff_gv (float): The site's cutoff today (the baseline's).
+        max_age_kyr (float, optional): Oldest age covered. Defaults to None: the oldest sample.
+        step_gv, min_duration_kyr, keep_recent_kyr (float, optional): Default to GAO_CUTOFF_HISTORY's.
+        label (str, optional): Label prefix. Defaults to "Rc".
+
+    Returns:
+        list[dict]: Excursion dicts (start_time_kyr, end_time_kyr, geomagnetic_cutoff, label), oldest first.
+    """
+    step = GAO_CUTOFF_HISTORY['step_gv'] if step_gv is None else step_gv
+    min_duration = GAO_CUTOFF_HISTORY['min_duration_kyr'] if min_duration_kyr is None else min_duration_kyr
+    keep_recent = GAO_CUTOFF_HISTORY['keep_recent_kyr'] if keep_recent_kyr is None else keep_recent_kyr
+    age_kyr, rc_gv = np.asarray(age_kyr, dtype=float), np.asarray(rc_gv, dtype=float)
+    order = np.argsort(age_kyr)
+    age_kyr, rc_gv = age_kyr[order], rc_gv[order]
+    max_age = age_kyr[-1] if max_age_kyr is None else float(max_age_kyr)
+    keep = age_kyr <= max_age
+    age_kyr, rounded = age_kyr[keep], np.round(rc_gv[keep] / step) * step
+    edges = np.concatenate([[0.], 0.5 * (age_kyr[1:] + age_kyr[:-1]), [max_age]])
+
+    def merge_equal(runs):
+        """Joins neighbouring runs of the same cutoff."""
+        out = []
+        for run in runs:
+            if out and out[-1][2] == run[2]:
+                out[-1][1] = run[1]
+            else:
+                out.append(list(run))
+        return out
+
+    runs = merge_equal([[edges[k], edges[k + 1], rounded[k]] for k in range(rounded.size)])
+    while len(runs) > 1:
+        short = [k for k, (a0, a1, _) in enumerate(runs) if a1 - a0 < min_duration and a1 > keep_recent]
+        if not short:
+            break
+        k = short[0]
+        j = min((n for n in (k - 1, k + 1) if 0 <= n < len(runs)), key=lambda n: abs(runs[n][2] - runs[k][2]))
+        lo, hi = min(j, k), max(j, k)
+        runs[lo:hi + 1] = [[runs[lo][0], runs[hi][1], runs[j][2]]]
+        runs = merge_equal(runs)
+    site = round(site_cutoff_gv / step) * step
+    return [{"start_time_kyr": -float(a1), "end_time_kyr": -float(a0), "geomagnetic_cutoff": float(c),
+             "label": f"{label} {c:g} GV"} for a0, a1, c in reversed(runs) if c != site]
+
+
 # --- Building a template ----------------------------------------------------------------------------------------------
 
 def _build_template(name, model_factory, t_since_yr=None, interaction_model=DEFAULT_INTERACTION_MODEL,
@@ -1052,18 +1205,23 @@ class FluxHistory:
         site (dict): The site given to every template.
         baseline (FluxTemplate): The baseline.
         events (list[dict]): 'template', 'spec', 'start_time_kyr', 'weight', 'label' of each event.
-        excursions (list[dict]): 'start_time_kyr', 'end_time_kyr', 'geomagnetic_cutoff', 'label' of each excursion.
+        excursions (list[dict]): 'start_time_kyr', 'end_time_kyr', 'geomagnetic_cutoff', 'label', 'source' of each
+            excursion ('source' None for those given, 'gao_cutoff_history' for the site's cutoff history).
+        latitude_deg, longitude_deg (float or None): The site's coordinates.
+        cutoff_history (dict or None): The site's cutoff record used (site_cutoff_history: 'age_kyr', 'rc_gv',
+            'cells'), None without it.
         template_dir (str): Where templates and response matrices are cached.
     """
 
     def __init__(self, baseline=None, events=None, excursions=None, template_dir=None, h_obs_km=None,
-                 geomagnetic_cutoff=None, interaction_model=None):
+                 geomagnetic_cutoff=None, interaction_model=None, pin_to_present=True, latitude_deg=None,
+                 longitude_deg=None, gao_cutoff_history=True):
         """
         Args:
             baseline (dict, FluxTemplate or str, optional): A spec (built on demand), a FluxTemplate or the name of a
                 saved template. Defaults to None (Hillas-Gaisser H3a, see FluxTemplate.get_or_build).
             events (list[dict], optional): Each with 'start_time_kyr' and 'template' (as in add_event), optionally
-                'weight' and 'label'. Defaults to None.
+                'weight', 'label' and 'pin_to_present'. Defaults to None.
             excursions (list[dict], optional): Each with 'start_time_kyr', 'end_time_kyr', 'geomagnetic_cutoff',
                 optionally 'label' (see add_excursion). Defaults to None.
             template_dir (str, optional): Where templates are loaded and saved. Defaults to None
@@ -1071,33 +1229,125 @@ class FluxHistory:
             h_obs_km, geomagnetic_cutoff, interaction_model (optional): The site, given once and applied to the
                 baseline, every event and the excursion variants. One not given here is taken from the baseline spec
                 if it has it (older notebooks), else the get_or_build default. An entry with a different value raises.
+            pin_to_present (bool, optional): Default of every event's pin_to_present (see add_event): the measured
+                flux today is the baseline, so the baseline is lowered, at the primary level, by what the pinned events
+                still add today (the quiet baseline, B - sum_k w_k excess_k(now)), and the summed flux equals the
+                baseline at t = 0. Before an event the flux is then below the measured one, after it fades too. False
+                adds the events on top of the measured flux (an unphysical scenario, exceeding today's data).
+                Defaults to True.
+            latitude_deg, longitude_deg (float, optional): The site's geographic coordinates [deg, east positive].
+                Needed for the cutoff history. Defaults to None.
+            gao_cutoff_history (bool, optional): With the coordinates, the site's cutoff over the last 100 kyr follows
+                Gao et al. 2022 (see GAO_CUTOFF_HISTORY), entered as excursions before the given ones (which override it
+                where they overlap); the site cutoff today is the record's at age 0 unless geomagnetic_cutoff is given.
+                Without coordinates, or False: the cutoff is constant (geomagnetic_cutoff, or the get_or_build default)
+                apart from the given excursions. Defaults to True.
 
         Raises:
             KeyError: If an event lacks 'start_time_kyr' or 'template'.
+            ValueError: If only one of latitude_deg, longitude_deg is given.
+            FileNotFoundError: If the cutoff history is asked for and its file is missing (gao_cutoff_grid).
         """
         self.template_dir = config.flux_template_dir() if template_dir is None else template_dir
+        if (latitude_deg is None) != (longitude_deg is None):
+            raise ValueError("give both latitude_deg and longitude_deg, or neither.")
+        self.latitude_deg = None if latitude_deg is None else float(latitude_deg)
+        self.longitude_deg = None if longitude_deg is None else float(longitude_deg)
+        self.cutoff_history = None
+        if gao_cutoff_history and latitude_deg is not None:
+            self.cutoff_history = site_cutoff_history(self.latitude_deg, self.longitude_deg)
+        elif gao_cutoff_history:
+            _print_once("Warning: FluxHistory without latitude_deg, longitude_deg: constant geomagnetic cutoff. Give "
+                        "the site's coordinates for its cutoff history over the last 100 kyr (Gao et al. 2022), or "
+                        "gao_cutoff_history=False.")
         baseline = {} if baseline is None else baseline
         site = {k: v for k, v in (("h_obs_km", h_obs_km), ("geomagnetic_cutoff", geomagnetic_cutoff),
                                   ("interaction_model", interaction_model)) if v is not None}
         if isinstance(baseline, dict):
             site = {**{k: baseline[k] for k in SITE_KEYS if k in baseline}, **site}
+        if self.cutoff_history is not None:
+            today = round(float(self.cutoff_history['rc_gv'][0]), 2)
+            if "geomagnetic_cutoff" not in site:
+                site["geomagnetic_cutoff"] = today
+            elif abs(site["geomagnetic_cutoff"] - today) > GAO_CUTOFF_HISTORY['step_gv']:
+                _print_once(f"Warning: FluxHistory geomagnetic_cutoff {site['geomagnetic_cutoff']} GV today, the "
+                            f"cutoff history gives {today} GV at ({self.latitude_deg}, {self.longitude_deg}): the past "
+                            "follows the history, the present the given value.")
         self.site = site
-        self._baseline_spec = self._with_site(baseline, "baseline")
+        self.pin_to_present = bool(pin_to_present)
+        self._measured_spec = self._with_site(baseline, "baseline")
+        self._baseline_spec = self._measured_spec
         self._baseline_cutoff_variants = {}
-        self.baseline = self._resolve(self._baseline_spec)
+        self._baseline = None
         self.events = []
         for event in (events or []):
             missing = [k for k in ("start_time_kyr", "template") if k not in event]
             if missing:
                 raise KeyError(f"flux event {event!r} has no {missing}.")
             self.add_event(event["start_time_kyr"], event["template"], weight=event.get("weight", 1.0),
-                           label=event.get("label"))
+                           label=event.get("label"), pin_to_present=event.get("pin_to_present"))
         self.excursions = []
+        if self.cutoff_history is not None:
+            for excursion in cutoff_staircase(self.cutoff_history['age_kyr'], self.cutoff_history['rc_gv'],
+                                              self.site["geomagnetic_cutoff"], label="Gao Rc100k"):
+                self.add_excursion(excursion["start_time_kyr"], excursion["end_time_kyr"],
+                                   excursion["geomagnetic_cutoff"], label=excursion["label"],
+                                   source="gao_cutoff_history")
         for excursion in (excursions or []):
             self.add_excursion(
                 excursion["start_time_kyr"], excursion["end_time_kyr"],
                 excursion["geomagnetic_cutoff"], label=excursion.get("label"),
             )
+
+    @property
+    def baseline(self):
+        """The baseline FluxTemplate the events add to: the measured baseline, or the quiet one when events are pinned
+        to the present (see __init__). Built on first use and after events change."""
+        if self._baseline is None:
+            self._baseline = self._resolve(self._baseline_spec)
+        return self._baseline
+
+    @property
+    def measured_baseline(self):
+        """The FluxTemplate of the baseline as given (the flux measured today), whatever the pinned events."""
+        if self._baseline_spec is self._measured_spec:
+            return self.baseline
+        return self._resolve(self._measured_spec)
+
+    def _update_pinned_baseline(self):
+        """Recomputes the baseline spec from the measured one and the pinned events started before the present: a
+        'Baseline' spec with their specs (without site keys and solver), weights and ages today in 'subtract' (see
+        primaries._baseline_source), and drops the built baseline and its excursion variants. An event older than the
+        time axis of its template is left out: the history adds only the template's extrapolation, ~0, past its end.
+        Called by add_event.
+
+        Raises:
+            TypeError: If a pinned event active today was not given as a spec dict, or the baseline is not a
+                'Baseline' spec dict (only a spec gives the primary flux to subtract).
+        """
+        pinned = [e for e in self.events if e["pin_to_present"] and e["start_time_kyr"] < 0
+                  and (e["template"].t_since_yr is None or -1e3 * e["start_time_kyr"] <= e["template"].t_since_yr[-1])]
+        if not pinned:
+            spec = self._measured_spec
+        else:
+            for event in pinned:
+                if not isinstance(event["spec"], dict):
+                    raise TypeError(
+                        f"Event {event['label'] or event['start_time_kyr']!r} started before the present and is pinned "
+                        "to it, which needs its primary flux: give it as a spec dict (e.g. {'kind': 'SN', ...}), or "
+                        "pin_to_present=False.")
+            base = self._measured_spec
+            if not (isinstance(base, dict) and base.get("kind", "Baseline") == "Baseline"):
+                raise TypeError("Pinning events to the present needs the baseline as a 'Baseline' spec dict (e.g. {} "
+                                "or {'model': 'H3a'}), not a pre-built template or a name; or give the events "
+                                "pin_to_present=False.")
+            subtract = [{"spec": {k: v for k, v in e["spec"].items() if k not in SITE_KEYS + ("solver",)},
+                         "weight": float(e["weight"]), "t_since_yr": -1e3 * e["start_time_kyr"]} for e in pinned]
+            spec = {**base, "subtract": list(base.get("subtract", [])) + subtract}
+        if spec != self._baseline_spec:
+            self._baseline_spec = spec
+            self._baseline = None
+            self._baseline_cutoff_variants = {}
 
     def _with_site(self, spec, label):
         """The spec with the site of the history; raises if it states a different site. Called by __init__ and
@@ -1148,7 +1398,7 @@ class FluxHistory:
             )
         raise TypeError(f"Unsupported template spec: {template!r}")
 
-    def add_event(self, start_time_kyr, template, weight=1.0, label=None):
+    def add_event(self, start_time_kyr, template, weight=1.0, label=None, pin_to_present=None):
         """Adds a flux event: from start_time_kyr on, weight times the transient template is added to the flux (events
         superpose, even the same template at nearby times).
 
@@ -1158,19 +1408,34 @@ class FluxHistory:
                 {"kind": "SN", "distance_pc": 200}, built on first use). Only a spec dict can follow excursions.
             weight (float, optional): Multiplies the template. Defaults to 1.
             label (str, optional): Name used in messages. Defaults to None.
+            pin_to_present (bool, optional): Whether the flux this event still adds today is part of the measured
+                baseline (see __init__): an event started before the present then lowers the baseline by its flux
+                today. False adds it on top of the measured flux. Events starting at or after the present are not
+                affected. Defaults to None (the history's pin_to_present).
 
         Returns:
             FluxTemplate: The template of the event.
+
+        Raises:
+            TypeError: If the event is pinned, started before the present and is not a spec dict, or the baseline is
+                not a spec (see _update_pinned_baseline); the event is then not added.
+            ValueError: If the pinned events exceed the baseline today (from the quiet baseline, when it is built).
         """
         template = self._with_site(template, label or f"event at {start_time_kyr} kyr")
         resolved = self._resolve(template)
         self.events.append({
             "template": resolved, "spec": template, "start_time_kyr": float(start_time_kyr),
             "weight": weight, "label": label, "_cutoff_variants": {},
+            "pin_to_present": self.pin_to_present if pin_to_present is None else bool(pin_to_present),
         })
+        try:
+            self._update_pinned_baseline()
+        except TypeError:
+            self.events.pop()
+            raise
         return resolved
 
-    def add_excursion(self, start_time_kyr, end_time_kyr, geomagnetic_cutoff, label=None):
+    def add_excursion(self, start_time_kyr, end_time_kyr, geomagnetic_cutoff, label=None, source=None):
         """Adds a geomagnetic excursion: over [start_time_kyr, end_time_kyr) the baseline and every event are read from
         templates built at geomagnetic_cutoff instead of the site's cutoff (a change of the existing flux, not a new
         source). MCEq has no time-dependent cutoff, so each affected template gets an independent variant at the
@@ -1183,23 +1448,31 @@ class FluxHistory:
             start_time_kyr, end_time_kyr (float): Window [kyr, same timeline].
             geomagnetic_cutoff (float): Cutoff during the excursion [GV].
             label (str, optional): Name used in messages. Defaults to None.
+            source (str, optional): Where it comes from ('gao_cutoff_history' for the site's cutoff history), for
+                plots and listings. Defaults to None (given by the user).
 
         Returns:
             dict: The excursion entry.
 
         Raises:
-            ValueError: If end_time_kyr <= start_time_kyr.
+            ValueError: If end_time_kyr <= start_time_kyr, or the window contains the present (t = 0): the flux
+                measured today is the baseline at the site's cutoff, so an excursion cannot be under way now.
         """
         if end_time_kyr <= start_time_kyr:
             raise ValueError(
                 f"Excursion end_time_kyr ({end_time_kyr}) must be after "
                 f"start_time_kyr ({start_time_kyr})."
             )
+        if start_time_kyr <= 0 < end_time_kyr:
+            raise ValueError(f"Excursion [{start_time_kyr}, {end_time_kyr}) kyr contains the present: the flux "
+                             "measured today is the baseline at the site's cutoff. End it at or before 0, or start it "
+                             "after.")
         excursion = {
             "start_time_kyr": float(start_time_kyr),
             "end_time_kyr": float(end_time_kyr),
             "geomagnetic_cutoff": float(geomagnetic_cutoff),
             "label": label,
+            "source": source,
         }
         self.excursions.append(excursion)
         return excursion
@@ -1296,16 +1569,30 @@ class FluxHistory:
             shape, t_b = shape + total.shape[-1:], t_b[..., None]
         total = np.broadcast_to(total, shape).copy()
 
+        # cutoff in force at each time (the later excursion wins where they overlap), then one stack per cutoff value:
+        # a cutoff history enters as many windows sharing a few values
+        active = np.full(t_b.shape, np.nan)
         for excursion in self.excursions:
-            mask = (t_b >= excursion["start_time_kyr"]) & (t_b < excursion["end_time_kyr"])
-            if not np.any(mask):
-                continue
-            excursion_total = self._flux_stack(
-                species, energy_gev, t_kyr, geomagnetic_cutoff=excursion["geomagnetic_cutoff"], zenith=zenith
-            )
-            excursion_total = np.broadcast_to(excursion_total, shape)
-            total = np.where(mask, excursion_total, total)
+            active[(t_b >= excursion["start_time_kyr"]) & (t_b < excursion["end_time_kyr"])] = \
+                excursion["geomagnetic_cutoff"]
+        for cutoff in np.unique(active[~np.isnan(active)]):
+            excursion_total = self._flux_stack(species, energy_gev, t_kyr, geomagnetic_cutoff=float(cutoff),
+                                               zenith=zenith)
+            total = np.where(active == cutoff, np.broadcast_to(excursion_total, shape), total)
         return total
+
+    def cutoff(self, t_kyr):
+        """Geomagnetic cutoff in force at absolute times t_kyr [GV]: the site's, replaced over each excursion window
+        (the later excursion wins where they overlap, as in flux). For plots and checks (plotting._draw_flux).
+
+        Returns:
+            np.ndarray: Cutoff [GV], shape of t_kyr (the site's is get_or_build's default, 5 GV, when none was given).
+        """
+        t = np.asarray(t_kyr, dtype=float)
+        out = np.full(t.shape, float(self.site.get("geomagnetic_cutoff", 5.0)))
+        for excursion in self.excursions:
+            out[(t >= excursion["start_time_kyr"]) & (t < excursion["end_time_kyr"])] = excursion["geomagnetic_cutoff"]
+        return out
 
     def get_map(self, species, t_grid_kyr, e_grid_gev=None):
         """Flux of one species on a (time, energy) grid: the form Paleodetector reads.

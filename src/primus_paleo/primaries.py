@@ -33,8 +33,6 @@ import re
 
 import numpy as np
 
-from scipy.special import erfc
-
 from ._core import SECONDS_PER_YEAR, fragment_za
 
 __all__ = ['list_flux_models', 'register_flux_model']
@@ -302,64 +300,6 @@ def egal_boost(E_gev, t_yr, boost=1.0, cutoff_rigidity_gv=2e9, duration_yr=1e5, 
     return {name: boost * f_t * a * 1e-4 * E ** (-gamma - 1.0) * np.exp(-E / (Z * cutoff_rigidity_gv))
             for name, (a, gamma, Z) in _H3A_POP3.items()}
 
-@register_flux_model("microquasar", time_grid={'t_min_yr': 10.0, 't_max_yr': 5e5, 'n_times': 250})
-def microquasar_flux(E_gev, t_yr, distance_pc, e_cut_gev=1e6, d0_cm2_s=2e28,
-                      delta=1.0 / 3.0):
-    species = {
-        "H":  {"A": 1, "Z": 1,  "f": 0.35},
-        "He4": {"A": 4, "Z": 2,  "f": 0.35},
-        "C":  {"A": 12, "Z": 6,  "f": 0.12},
-        "Si": {"A": 28, "Z": 14, "f": 0.08},
-        "Fe": {"A": 56, "Z": 26, "f": 0.10}
-    }
-
-    eta = 0.1       # paper kaci
-    E0 = 1.0        # GeV (m_p*c^2) (paper kaci)
-
-    if t_yr <= 10**5 and t_yr > 0:
-        L0 = (10**39.5)*624.15     # erg*conversion_GeV/s (paper kaci)
-    else:
-        L0 = 0
-
-    weights_f_Z = {
-        name: data["f"] * data["Z"]**(-delta)
-        for name, data in species.items()
-    }
-
-    cost_norm = sum(weights_f_Z.values())
-    sum_weights = 0
-
-    for name, val in weights_f_Z.items():
-        data = species[name]
-        denom = (val/cost_norm)*np.log(data["Z"]*e_cut_gev/(E0*data["A"]))
-        sum_weights += denom
-
-    K_tot = eta*L0/sum_weights
-    N_A = {}
-
-    for name, val in weights_f_Z.items():
-        data = species[name]
-        N_A[name] = K_tot*(val/cost_norm)*E_gev**(-2)*np.exp(-E_gev/(e_cut_gev*data["Z"]))
-
-    distance_cm = distance_pc*CM_PER_PC # parsec*conversion_cm
-    t_exp_tot = 10**5*SECONDS_PER_YEAR # anni*conversion_s
-    E_norm = 1.0 # GeV
-    cost_flux = SPEED_OF_LIGHT_CM_S/(4*np.pi)
-    func_A = {}  # cm^(-3)*GeV^(-1)
-
-    for name, val in species.items():
-        data = species[name]
-        func_A[name] = N_A[name]*erfc(distance_cm/np.sqrt(4*t_exp_tot*d0_cm2_s*(E_gev/(data["Z"]*E_norm))**delta))/(4*np.pi*distance_cm*d0_cm2_s*(E_gev/(data["Z"]*E_norm))**delta)
-
-    return {
-        "H" : cost_flux*func_A["H"],
-        "He" : cost_flux*func_A["He4"],
-        "CNO" : cost_flux*func_A["C"],
-        "MgAlSi" : cost_flux*func_A["Si"],
-        "Fe" : cost_flux*func_A["Fe"]
-    }
-
-
 
 # --- Tabulated fluxes -------------------------------------------------------------------------------------------------
 # energy-like key -> (flux key, conversion factor to energy per nucleus: 'one', 'A' or 'Z')
@@ -513,9 +453,88 @@ def _spec_hash(values):
     return hashlib.sha1(json.dumps(encode(values), sort_keys=True, default=str).encode()).hexdigest()[:10]
 
 
+# Energies per nucleus [GeV] on which a pinned baseline is checked to stay positive (PinnedSource).
+PIN_CHECK_ENERGIES_GEV = np.logspace(0., 11., 441)
+
+
+class _PinnedSource(PrimarySource):
+    """A baseline minus the present-day primary flux of the events pinned to it (FluxHistory, pin_to_present): the
+    'quiet' baseline, such that baseline + events = measured baseline today. Every nucleus of the baseline or of an
+    event is included (one only in an event would be negative, and raises).
+
+    Raises:
+        ValueError: If the result is negative at some energy (the events exceed the measured flux today).
+    """
+
+    def __init__(self, base, terms, labels):
+        self.base, self.terms = base, terms
+        self.nucleus_ids = sorted(set(base.nucleus_ids).union(*(src.nucleus_ids for _, src in terms)))
+        self.name = 'pinned ' + getattr(base, 'name', 'baseline')
+        E = PIN_CHECK_ENERGIES_GEV
+        base_flux = self._flux_of(base, {cid: E for cid in self.nucleus_ids})
+        problems = []
+        for cid in self.nucleus_ids:
+            removed = sum(w * self._flux_of(src, {cid: E}).get(cid, 0.) for w, src in terms)
+            ratio = np.divide(removed, base_flux.get(cid, np.zeros_like(E)), out=np.full(E.shape, np.inf),
+                              where=base_flux.get(cid, np.zeros_like(E)) > 0)
+            bad = (removed > 0) & (ratio > 1. + 1e-9)
+            if np.any(bad):
+                problems.append(f"nucleus {cid}: the events today exceed the baseline up to {np.max(ratio[bad]):.3g}x "
+                                f"at {E[bad][0]:.3g}-{E[bad][-1]:.3g} GeV")
+        if problems:
+            raise ValueError("Pinning to the present gives a negative baseline: " + "; ".join(problems)
+                             + f". Events: {', '.join(labels)}. Such events are excluded by today's flux; give them "
+                               "pin_to_present=False to show them anyway.")
+
+    @staticmethod
+    def _flux_of(source, energies):
+        """Fluxes of a source at energies of the nuclei it has (zero for the others)."""
+        own = {cid: E for cid, E in energies.items() if cid in source.nucleus_ids}
+        return source.fluxes(own) if own else {}
+
+    def fluxes(self, energies):
+        """See PrimarySource.fluxes."""
+        out = {cid: np.zeros(np.shape(E)) for cid, E in energies.items()}
+        for cid, value in self._flux_of(self.base, energies).items():
+            out[cid] = out[cid] + value
+        for weight, source in self.terms:
+            for cid, value in self._flux_of(source, energies).items():
+                out[cid] = out[cid] - weight * value
+        return out
+
+
 def _baseline_source(params):
-    """'Baseline' spec: a crflux model ('model', default 'H3a') or a steady flux of another kind ('flux'). Called by
+    """'Baseline' spec: a crflux model ('model', default 'H3a') or a steady flux of another kind ('flux'), minus the
+    present-day flux of the pinned events ('subtract', set by FluxHistory: a list of {'spec', 'weight', 't_since_yr'};
+    the label then gets '_pinned_' and a hash of them). Events with no flux today (zero at every PIN_CHECK_ENERGIES_GEV)
+    are dropped, so a history whose pinned events have all faded keeps the plain baseline and its name. Called by
     _primary_source, as every builder below: returns (label, factory, times), see there."""
+    subtract = params.pop('subtract', None)
+    label, factory, times = _plain_baseline_source(params)
+    if not subtract:
+        return label, factory, times
+    terms, kept = [], []
+    for entry in subtract:
+        ev_label, ev_factory, ev_times = _primary_source(dict(entry['spec']))
+        t_since = None if ev_times is None else float(entry['t_since_yr'])
+        source = ev_factory(t_since)
+        today = source.fluxes({cid: PIN_CHECK_ENERGIES_GEV for cid in source.nucleus_ids})
+        if float(entry['weight']) == 0. or not any(np.any(v != 0) for v in today.values()):
+            continue
+        terms.append((float(entry['weight']), ev_factory, t_since, ev_label))
+        kept.append({'spec': entry['spec'], 'weight': float(entry['weight']), 't_since_yr': float(entry['t_since_yr'])})
+    if not terms:
+        return label, factory, times
+    pinned = label + '_pinned_' + _spec_hash({'subtract': kept})
+
+    def pinned_factory(t):
+        """The baseline minus each pinned event at its present age."""
+        return _PinnedSource(factory(None), [(w, f(t_since)) for w, f, t_since, _ in terms], [lab for *_, lab in terms])
+    return pinned, pinned_factory, None
+
+
+def _plain_baseline_source(params):
+    """The 'Baseline' spec without pinned events (see _baseline_source)."""
     if 'flux' in params:
         inner = dict(params.pop('flux'))
         if params:
