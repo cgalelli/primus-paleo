@@ -2,5 +2,15 @@
   "target_length_m": 200.0,
   "target_radius_m": 10.0,
   "depth_reference_z_m": 100.0,
-  "density_g_cm3": 2.16
+  "density_g_cm3": 2.16,
+  "code_version": {
+    "primus_paleo": "0.1.0",
+    "git_commit": "6808786f-dirty"
+  },
+  "n_events": {
+    "196.841945": 10000,
+    "225.393390": 10000,
+    "258.086154": 10000,
+    "295.520924": 10000
+  }
 }
