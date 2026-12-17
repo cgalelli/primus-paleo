@@ -12,8 +12,8 @@ entered as excursions.
 Specs. A template is described by a spec dict of one of three kinds (details in primaries):
   * 'Baseline' (default, {} = Hillas-Gaisser H3a): a steady crflux model, or a steady analytical / tabulated flux;
   * an analytical model, a function f(E_gev, t_yr, **params) -> {nucleus: flux} registered under a short name
-    (register_flux_model; built in: 'SN', 'Egal'; list_flux_models() shows them), or {'kind': 'Analytical',
-    'function': f};
+    (register_flux_model; built in: 'SN', 'SNR_escape', 'SN_sum', 'Egal'; list_flux_models() shows them), or
+    {'kind': 'Analytical', 'function': f};
   * 'Tabulated': arrays per nucleus, on their own energy grids and a time axis.
 The site, given once to FluxHistory, completes every spec: h_obs_km (altitude, default sea level),
 geomagnetic_cutoff [GV] (default 5) and interaction_model (default DEFAULT_INTERACTION_MODEL).
@@ -40,8 +40,17 @@ Caching (_cached). Templates and response matrices are kept in memory for the se
 <template_dir>/Response_*.npz, and templates of the 'direct' solver (or all of them, with SAVE_RESPONSE_TEMPLATES) to
 <template_dir>/<name>.npz (default config.flux_template_dir()).
 
-Layout: settings; MCEq runs; response matrix; low-energy extension; geomagnetic cutoff history; building a
-template; FluxTemplate; FluxHistory.
+Supernova populations. evoli_generator draws random supernovae around the Sun (rate and Galactic distribution of
+Evoli et al. 2021) and returns them as events for FluxHistory: the near, young ones one by one, the rest summed in one
+'SN_sum' template.
+
+Comparing histories. FluxHistory.band_flux_ratio gives the flux of a species integrated over an energy band,
+divided by today's measured flux in the same band, against time; FluxHistory.event_share the share of today's
+measured flux made by the events; time_average averages such curves over an interval (plotting.plot_flux_ensemble
+draws them for many histories at once).
+
+Layout: settings; MCEq runs; response matrix; low-energy extension; geomagnetic cutoff history; supernova
+populations; building a template; FluxTemplate; FluxHistory; comparing histories.
 """
 
 import os
@@ -52,10 +61,12 @@ from scipy.special import erfc, roots_jacobi
 
 from . import config
 from ._core import log_interp1d
-from .primaries import (PrimaryFlux, _SourceAsCrflux, _primary_source, nucleon_spectra, primary_spectrum_spec,
+from .primaries import (DEFAULT_TIME_GRID, PIN_CHECK_ENERGIES_GEV, PrimaryFlux, _FLUX_MODELS, _SourceAsCrflux,
+                        _check_parameters, _primary_source, nucleon_spectra, primary_spectrum_spec,
                         total_nucleus_flux)
 
-__all__ = ['FluxHistory', 'FluxTemplate', 'MCEQ_SPECIES', 'site_cutoff_history', 'cutoff_staircase']
+__all__ = ['FluxHistory', 'FluxTemplate', 'MCEQ_SPECIES', 'site_cutoff_history', 'cutoff_staircase',
+           'evoli_generator', 'clear_template_cache', 'time_average']
 
 
 # --- Settings: zenith quadrature, species, solvers ------------------------------------------------------------------
@@ -115,6 +126,14 @@ SAVE_RESPONSE_TEMPLATES = False
 # interaction model).
 _RESPONSE_CACHE = {}
 _TEMPLATE_CACHE = {}
+
+
+def clear_template_cache():
+    """Empties the session's in-memory template cache, keeping the response matrices. Templates still held by a
+    FluxHistory or a Paleodetector stay alive; the others are freed and rebuilt (from the cached matrix) when next
+    needed. For loops over many flux histories that would otherwise keep every template and its cutoff variants in
+    memory (the scenario ensembles of the RSC notebook)."""
+    _TEMPLATE_CACHE.clear()
 
 
 def _cached(memory, key, path, load, build, use_disk=True, force_rebuild=False):
@@ -729,7 +748,7 @@ def _zenith_shapes(e_grid, intensities, weights, cos_zenith, e_ext):
 # cutoff can change fast: at Rising Star it falls from ~13 to 7.6 GV over the last ~300 yr, the South Atlantic Anomaly),
 # runs at the site cutoff left out. Before 100 ka the cutoff is the site's (no record yet). At Rising Star (26 S,
 # 27.7 E): 0.4 kyr and 0.5 GV give 108 windows with 26 cutoff values, median |Rc - staircase| 0.27 GV.
-GAO_CUTOFF_HISTORY = {'file': 'Rc100k_v1.txt', 'step_gv': 0.5, 'min_duration_kyr': 0.4, 'keep_recent_kyr': 0.5}
+GAO_CUTOFF_HISTORY = {'file': 'Rc100k_v1.txt', 'step_gv': 1.0, 'min_duration_kyr': 0.4, 'keep_recent_kyr': 0.5}
 GAO_GRID_LAT_DEG = np.arange(-85., 86., 5.)
 GAO_GRID_LON_DEG = np.arange(0., 361., 5.)
 _CUTOFF_GRID_CACHE = {}
@@ -862,6 +881,195 @@ def cutoff_staircase(age_kyr, rc_gv, site_cutoff_gv, max_age_kyr=None, step_gv=N
     site = round(site_cutoff_gv / step) * step
     return [{"start_time_kyr": -float(a1), "end_time_kyr": -float(a0), "geomagnetic_cutoff": float(c),
              "label": f"{label} {c:g} GV"} for a0, a1, c in reversed(runs) if c != site]
+
+
+# --- Supernova populations ------------------------------------------------------------------------------------------
+
+# Random supernovae around the Sun (evoli_generator), after Evoli, Amato, Blasi & Aloisio 2021, PRD 104, 123029, Sect.
+# II: Galactic rate 0.03 / yr, flat in time; galactocentric surface density f(r) ~ (r / r_sun)^a exp(-b (r - r_sun) /
+# r_sun) with a = 1.9, b = 5.0, r_sun = 8.5 kpc (their Eq. 5); Gaussian in z with sigma 100 pc. 'jelly': uniform in
+# azimuth. 'spiral': the four arms of Faucher-Giguere & Kaspi 2006 (ApJ 643, 332, Table 2 and Sect. 3.2.1), the
+# procedure Evoli et al. follow: an arm drawn at random, the azimuth of its centroid at the drawn radius, theta(r) =
+# k ln(r / r0) + theta0, plus theta_corr exp(-0.35 r / kpc) with theta_corr uniform in [0, 2 pi), then a shift by a
+# normal deviate of sigma 0.07 r in a random direction. The Sun is at (x, y) = (0, r_sun): between the
+# Carina-Sagittarius arm (1.2 kpc towards the Galactic centre) and Perseus (2.1 kpc outwards), as in their Fig. 1.
+# Each supernova is a point burst (primaries.sn_burst, as Evoli et al.) with 10 % of 1e51 erg in cosmic rays; Evoli et
+# al. fit the energy to the data for their own transport, which is not reproduced here.
+EVOLI_POPULATION = {'rate_per_yr': 0.03, 'r_sun_kpc': 8.5, 'radial_a': 1.9, 'radial_b': 5.0, 'z_sigma_kpc': 0.1,
+                    'r_galaxy_kpc': 30.0}
+SPIRAL_ARMS = {'Norma': (4.25, 3.48, 1.57), 'Carina-Sagittarius': (4.25, 3.48, 4.71), 'Perseus': (4.89, 4.90, 4.09),
+               'Crux-Scutum': (4.89, 4.90, 0.95)}  # k, r0 [kpc], theta0 [rad]
+# Source spectra of Evoli et al. (Sect. III A: gamma_H 2.3, gamma_He 2.25, cutoff at 7 PV), as parameters of each
+# model when another than SN_burst (whose defaults they are) is chosen. SNR_escape keeps Bhadra et al.'s energy
+# fractions and takes their Galactic diffusion, D0 = 1.55e28 cm^2/s at 3 GeV with delta 0.54, not the slower one they
+# give the nearby remnants; SN is protons only, with Thomas & Yelland's transport.
+EVOLI_MODEL_PARAMS = {'SN_burst': {},
+                      'SNR_escape': {'nuclei': {'H': (1, 1, 2.3, 0.25), 'He': (2, 4, 2.25, 0.031)}, 'r_cut_gv': 7e6,
+                                     'd0_cm2_s': 1.55e28, 'rigidity0_gv': 3.0, 'delta': 0.54},
+                      'SN': {'index': 2.3, 'e_cut_gev': 7e6}}
+
+
+def _draw_galactic_supernovae(rng, n, spatial, population):
+    """Positions [kpc] of n supernovae in the Galaxy, x, y in the plane (Sun at (0, r_sun)), z above it, after
+    EVOLI_POPULATION and SPIRAL_ARMS. Called by evoli_generator."""
+    r_sun, a, b = population['r_sun_kpc'], population['radial_a'], population['radial_b']
+    grid = np.linspace(0.0, population['r_galaxy_kpc'], 30001)
+    pdf = grid * (grid / r_sun) ** a * np.exp(-b * (grid - r_sun) / r_sun)  # surface density times r
+    cdf = np.cumsum(pdf)
+    r = np.interp(rng.random(n), cdf / cdf[-1], grid)
+    if spatial == 'jelly':
+        theta = rng.uniform(0.0, 2 * np.pi, n)
+        x, y = r * np.cos(theta), r * np.sin(theta)
+    elif spatial == 'spiral':
+        k, r0, theta0 = np.array(list(SPIRAL_ARMS.values()))[rng.integers(0, len(SPIRAL_ARMS), n)].T
+        theta = k * np.log(np.maximum(r, 1e-3) / r0) + theta0 + rng.uniform(0.0, 2 * np.pi, n) * np.exp(-0.35 * r)
+        shift, phi = rng.normal(0.0, 0.07 * r), rng.uniform(0.0, 2 * np.pi, n)
+        x, y = r * np.cos(theta) + shift * np.cos(phi), r * np.sin(theta) + shift * np.sin(phi)
+    else:
+        raise ValueError(f"spatial must be 'spiral' or 'jelly', got {spatial!r}.")
+    return x, y, rng.normal(0.0, population['z_sigma_kpc'], n)
+
+
+def _share_today(events, baseline_spec):
+    """Largest share of the baseline's primary flux that the events give today, per nucleus, over
+    PIN_CHECK_ENERGIES_GEV (the energies of the pinning check): {CORSIKA id: (share, energy [GeV])}. Called by
+    evoli_generator."""
+    _, base_factory, _ = _primary_source(dict(baseline_spec))
+    base = base_factory(None)
+    E = PIN_CHECK_ENERGIES_GEV
+    totals = {}
+    for event in events:
+        _, factory, times = _primary_source(dict(event['template']))
+        source = factory(None if times is None else -1e3 * event['start_time_kyr'])
+        for cid, v in source.fluxes({cid: E for cid in source.nucleus_ids}).items():
+            totals[cid] = totals.get(cid, 0.0) + event.get('weight', 1.0) * v
+    out = {}
+    for cid, v in totals.items():
+        b = base.fluxes({cid: E})[cid] if cid in base.nucleus_ids else np.zeros_like(E)
+        ratio = np.divide(v, b, out=np.where(v > 0, np.inf, 0.0), where=b > 0)
+        j = int(np.argmax(ratio))
+        out[cid] = (float(ratio[j]), float(E[j]))
+    return out
+
+
+def evoli_generator(n_realisations=1, seed=None, model="SN_burst", model_params=None, spatial="spiral",
+                    oldest_kyr=-5000.0, window_start_kyr=-500.0, r_max_pc=1000.0, near_pc=100.0, step_kyr=2.0,
+                    energy_scale=1.0, e_min_gev_per_nucleon=1.0, max_share_today=1.0, max_draws=100, baseline=None,
+                    population=None):
+    """Random realisations of the supernovae around the Sun, as flux events for FluxHistory (events=...): the rate and
+    Galactic distribution of Evoli et al. 2021 (EVOLI_POPULATION, SPIRAL_ARMS), each supernova a burst of one
+    registered model (default "SN_burst": a point burst with 10 % of 1e51 erg in H and He, the spectra of Evoli et
+    al. and a Galactic diffusion coefficient), weighted by energy_scale. Used to give the envelope of
+    flux histories that unknown supernovae allow, next to the known remnants (Vela, Geminga, ...), which are not
+    drawn here and are added as events of their own.
+
+    The whole Galaxy is drawn from oldest_kyr to the present; the supernovae within r_max_pc of the Sun are kept, the
+    rest of the Galaxy and of its past being part of the steady baseline. Every event is an 'SN_sum' template
+    (primaries.sn_sum), with the cut e_min_gev_per_nucleon. Those within near_pc that explode after window_start_kyr
+    become events of their own, one supernova each, on the model's log-spaced time axis (which resolves the first
+    years after the explosion); all the others are summed in one event starting at oldest_kyr, on an evenly spaced
+    time axis of step_kyr from
+    window_start_kyr to the present (before window_start_kyr its flux is held at its value there, so the history is
+    meant for times after window_start_kyr). Events are pinned to the present (pin_to_present True), so that each
+    realisation gives today's measured flux; a realisation whose supernovae give today more than max_share_today of
+    the baseline (any nucleus, any energy of the pinning check, PIN_CHECK_ENERGIES_GEV) is excluded by today's flux
+    and drawn again, up to max_draws times.
+
+    Transport is the model's own, in infinite space: the escape through the halo boundary (Evoli et al. take H =
+    5 kpc) is left out, which is good while the diffusion length sqrt(4 D t) stays well below H, at the energies and
+    ages that matter here.
+
+    Args:
+        n_realisations (int, optional): Number of realisations. Defaults to 1.
+        seed (int, optional): Seed of numpy's default_rng; the same seed and arguments give the same realisations.
+            Defaults to None (fresh entropy).
+        model (str, optional): Registered model of each supernova ('SN_burst', 'SNR_escape' or 'SN'; any model taking
+            distance_pc and broadcasting, see primaries.sn_sum). Defaults to "SN_burst".
+        model_params (dict, optional): Parameters of the model, over EVOLI_MODEL_PARAMS[model]. Defaults to None.
+        spatial (str, optional): 'spiral' (four arms) or 'jelly' (radial profile only). Defaults to "spiral".
+        oldest_kyr (float, optional): Oldest explosion drawn [kyr, negative]. Defaults to -5000.
+        window_start_kyr (float, optional): Start of the time the history is meant for [kyr]. Defaults to -500.
+        r_max_pc (float, optional): Distance from the Sun within which supernovae are kept [pc]. Defaults to 1000.
+        near_pc (float, optional): Distance within which a supernova exploding in the window is an event of its own
+            [pc]; 0 sums them all. Every event of its own takes, in a history that follows the cutoff record, one
+            template per cutoff value it lives through (about 20), which is what costs memory. Defaults to 100.
+        step_kyr (float, optional): Time step of the summed template [kyr]. Defaults to 2.
+        energy_scale (float, optional): Weight of every supernova (the events' weight), i.e. its energy in units of
+            the model's. Defaults to 1.
+        e_min_gev_per_nucleon (float, optional): Kinetic energy per nucleon below which the supernovae add nothing
+            (see primaries.sn_sum); None for no cut. Defaults to 1.
+        max_share_today (float, optional): Largest share of today's baseline flux allowed. Defaults to 1 (only what
+            pinning cannot take: a negative quiet baseline).
+        max_draws (int, optional): Draws per realisation before giving up. Defaults to 100.
+        baseline (dict, optional): Baseline spec the shares are taken against (as FluxHistory's). Defaults to None
+            ({}: H3a).
+        population (dict, optional): Values over EVOLI_POPULATION. Defaults to None.
+
+    Returns:
+        list[dict]: One per realisation: 'events' (list of event dicts for FluxHistory: 'start_time_kyr',
+        'template' (spec), 'weight', 'label', 'pin_to_present'), 'energy_scale', 'sources' (dict of arrays over the
+        kept supernovae, oldest first: 'time_kyr', 'distance_pc', 'x_kpc', 'y_kpc', 'z_kpc', 'own_event' (bool)),
+        'share_today' ({CORSIKA id: (largest share of the baseline, energy [GeV])}), 'n_galaxy' (supernovae drawn in
+        the Galaxy), 'n_redrawn' (draws excluded by max_share_today).
+
+    Raises:
+        ValueError: For an unknown model or spatial model, invalid times or distances, or model parameters the model
+            does not take.
+        RuntimeError: If max_draws draws in a row are all excluded by today's flux.
+    """
+    if model not in _FLUX_MODELS:
+        raise ValueError(f"Unknown model {model!r}; registered: {', '.join(_FLUX_MODELS)}.")
+    if not oldest_kyr < window_start_kyr < 0:
+        raise ValueError(f"Need oldest_kyr < window_start_kyr < 0, got {oldest_kyr}, {window_start_kyr}.")
+    if not 0 <= near_pc <= r_max_pc:
+        raise ValueError(f"Need 0 <= near_pc <= r_max_pc, got {near_pc}, {r_max_pc}.")
+    population = {**EVOLI_POPULATION, **(population or {})}
+    params = {**EVOLI_MODEL_PARAMS.get(model, {}), **(model_params or {})}
+    function = _FLUX_MODELS[model]['function']
+    _check_parameters(function, {**params, 'distance_pc': 1.0}, model)
+    own_grid = dict(_FLUX_MODELS[model]['time_grid'] or DEFAULT_TIME_GRID)
+    n_steps = int(np.ceil(-window_start_kyr / step_kyr))
+    baseline = {} if baseline is None else baseline
+    energy_scale = float(energy_scale)
+    rng = np.random.default_rng(seed)
+    out = []
+    for _ in range(int(n_realisations)):
+        for n_redrawn in range(int(max_draws)):
+            n_galaxy = int(rng.poisson(population['rate_per_yr'] * -oldest_kyr * 1e3))
+            x, y, z = _draw_galactic_supernovae(rng, n_galaxy, spatial, population)
+            t = rng.uniform(oldest_kyr, 0.0, n_galaxy)
+            d = 1e3 * np.sqrt(x ** 2 + (y - population['r_sun_kpc']) ** 2 + z ** 2)
+            keep = np.flatnonzero(d < r_max_pc)
+            keep = keep[np.argsort(t[keep])]
+            own = (d[keep] < near_pc) & (t[keep] >= window_start_kyr)
+            events = []
+            for i in keep[own]:
+                spec = {"kind": "SN_sum", "model": model, "model_params": params, "explosion_yr": [0.0],
+                        "distances_pc": [float(d[i])], "e_min_gev_per_nucleon": e_min_gev_per_nucleon, **own_grid}
+                spec["t_max_yr"] = max(float(own_grid["t_max_yr"]), -1e3 * float(t[i]))
+                events.append({"start_time_kyr": float(t[i]), "template": spec, "weight": energy_scale,
+                               "pin_to_present": True, "label": f"SN {t[i]:.1f} kyr, {d[i]:.0f} pc"})
+            summed = keep[~own]
+            if summed.size:
+                spec = {"kind": "SN_sum", "model": model, "model_params": params,
+                        "e_min_gev_per_nucleon": e_min_gev_per_nucleon,
+                        "explosion_yr": [1e3 * float(t[i] - oldest_kyr) for i in summed],
+                        "distances_pc": [float(d[i]) for i in summed],
+                        "t_min_yr": 1e3 * float(window_start_kyr - oldest_kyr), "t_max_yr": -1e3 * float(oldest_kyr),
+                        "n_times": n_steps + 1, "t_spacing": "linear"}
+                events.append({"start_time_kyr": float(oldest_kyr), "template": spec, "weight": energy_scale,
+                               "pin_to_present": True, "label": f"SN population ({summed.size} summed)"})
+            share = _share_today(events, baseline) if events else {}
+            if all(v[0] <= max_share_today for v in share.values()):
+                break
+        else:
+            raise RuntimeError(f"{max_draws} draws in a row give today more than {max_share_today} of the baseline "
+                               "flux: raise max_share_today, or change the model or its parameters.")
+        out.append({"events": events, "energy_scale": energy_scale, "share_today": share, "n_galaxy": n_galaxy,
+                    "n_redrawn": n_redrawn,
+                    "sources": {"time_kyr": t[keep], "distance_pc": d[keep], "x_kpc": x[keep], "y_kpc": y[keep],
+                                "z_kpc": z[keep], "own_event": own}})
+    return out
 
 
 # --- Building a template ----------------------------------------------------------------------------------------------
@@ -1500,11 +1708,13 @@ class FluxHistory:
         cache[geomagnetic_cutoff] = variant
         return variant
 
-    def _flux_stack(self, species, energy_gev, t_kyr, geomagnetic_cutoff=None, zenith=False):
+    def _flux_stack(self, species, energy_gev, t_kyr, geomagnetic_cutoff=None, zenith=False, latest_kyr=None):
         """Baseline plus every event (each at its time since the start, in years) at absolute times t_kyr, with the
         site's templates (geomagnetic_cutoff None) or their variants at an excursion cutoff. With zenith, the
         intensities at the quadrature angles (flux * zenith_shape of each template, last axis) instead of the flux.
-        Called by flux and angular_flux.
+        Events starting after latest_kyr are left out: flux uses the stack of a cutoff only at the times that cutoff
+        is in force, the latest of which it passes here, so an event is never rebuilt at a cutoff that ended before it
+        started (each variant is a full template). Called by flux.
         """
         if geomagnetic_cutoff is None:
             baseline = self.baseline
@@ -1523,6 +1733,8 @@ class FluxHistory:
         total = term(baseline)
         total = np.broadcast_to(total, shape + total.shape[len(np.shape(energy_gev)):]).copy()
         for event in self.events:
+            if latest_kyr is not None and event["start_time_kyr"] > latest_kyr:
+                continue
             if geomagnetic_cutoff is None:
                 template = event["template"]
             else:
@@ -1570,14 +1782,16 @@ class FluxHistory:
         total = np.broadcast_to(total, shape).copy()
 
         # cutoff in force at each time (the later excursion wins where they overlap), then one stack per cutoff value:
-        # a cutoff history enters as many windows sharing a few values
+        # a cutoff history enters as many windows sharing a few values. Each stack takes only the events started by
+        # the last time its cutoff is in force (latest_kyr), so young events get no variants at older cutoffs
         active = np.full(t_b.shape, np.nan)
         for excursion in self.excursions:
             active[(t_b >= excursion["start_time_kyr"]) & (t_b < excursion["end_time_kyr"])] = \
                 excursion["geomagnetic_cutoff"]
         for cutoff in np.unique(active[~np.isnan(active)]):
+            latest = float(np.max(t_b[active == cutoff]))
             excursion_total = self._flux_stack(species, energy_gev, t_kyr, geomagnetic_cutoff=float(cutoff),
-                                               zenith=zenith)
+                                               zenith=zenith, latest_kyr=latest)
             total = np.where(active == cutoff, np.broadcast_to(excursion_total, shape), total)
         return total
 
@@ -1635,3 +1849,92 @@ class FluxHistory:
         tt = t_grid_kyr.reshape(-1, *([1] * e_grid_gev.ndim))
         intensity = self.flux(species, e_grid_gev[None], tt, zenith=True)
         return self.baseline.cos_zenith, self.baseline.zenith_weights, intensity
+
+    def band_flux_ratio(self, species, t_kyr, e_lo_gev, e_hi_gev, n_energies=64):
+        """Flux of one species integrated over an energy band, divided by today's measured flux integrated over the
+        same band, at absolute times t_kyr: how much more (or less) of that species the site received than today.
+
+        The band is sampled at n_energies log-spaced energies and integrated linearly in energy (np.trapezoid), the
+        same for the history (flux, excursions included) and for measured_baseline. A general-purpose comparison of
+        histories, e.g. neutrons 10 MeV-10 GeV as a proxy of the 10Be/26Al production, muons 10 GeV-1 TeV for what
+        reaches a cave; plotting.plot_flux_ensemble draws the curves of many histories.
+
+        Args:
+            species (str): Template species (MCEQ_SPECIES key or 'primary').
+            t_kyr (array_like): Absolute times [kyr, 0 = present], 1D.
+            e_lo_gev, e_hi_gev (float): Ends of the band [GeV].
+            n_energies (int, optional): Energies sampled in the band. Defaults to 64.
+
+        Returns:
+            np.ndarray: Band flux / today's measured band flux, shape of t_kyr.
+
+        Raises:
+            ValueError: If the band is empty (e_lo_gev >= e_hi_gev or not positive).
+        """
+        if not 0.0 < e_lo_gev < e_hi_gev:
+            raise ValueError(f"band must satisfy 0 < e_lo_gev < e_hi_gev, got ({e_lo_gev}, {e_hi_gev}).")
+        energies = np.geomspace(e_lo_gev, e_hi_gev, int(n_energies))
+        flux = self.get_map(species, np.atleast_1d(t_kyr), energies)[2]
+        today = np.trapezoid(self.measured_baseline.flux(species, energies), energies)
+        return (np.trapezoid(flux, energies, axis=1) / today).reshape(np.shape(t_kyr))
+
+    def event_share(self, energy_gev, t_kyr=0.0, species='primary'):
+        """Share of today's measured flux made by the events at time t_kyr: the sum of weight * flux of every event
+        started by then (at its time since the start, as in flux), divided by measured_baseline, energy by energy.
+        At t_kyr = 0 with events pinned to the present, the part of today's measured flux they claim; at other
+        times, how large the events were then compared to today.
+
+        Uses the events' own templates at the site's cutoff (no excursion variants): meant for 'primary', which the
+        cutoff does not change. A general-purpose diagnostic of a supernova scenario (catalogue, population), e.g.
+        next to plotting.plot_flux_ensemble.
+
+        Args:
+            energy_gev (array_like): Energies [GeV] (per nucleus for 'primary').
+            t_kyr (float, optional): Absolute time [kyr, 0 = present]. Defaults to 0.
+            species (str, optional): Template species. Defaults to 'primary'.
+
+        Returns:
+            np.ndarray: Events' flux / today's measured flux, shape of energy_gev (zeros without events).
+        """
+        energy_gev = np.asarray(energy_gev, dtype=float)
+        total = np.zeros_like(energy_gev)
+        for event in self.events:
+            if event["start_time_kyr"] <= t_kyr:
+                t_since_yr = (float(t_kyr) - event["start_time_kyr"]) * 1.e3
+                total = total + event["weight"] * event["template"].flux(species, energy_gev, t_since_yr=t_since_yr)
+        today = self.measured_baseline.flux(species, energy_gev)
+        return np.divide(total, today, out=np.zeros_like(total), where=today > 0)
+
+
+# --- Comparing histories ---------------------------------------------------------------------------------------------
+
+def time_average(t, curves, t0, t1, n_points=2001):
+    """Time average of one or more curves over [t0, t1], interpolated linearly to the interval's ends (so that an
+    interval shorter than the grid step, or not on it, is averaged right).
+
+    A general-purpose helper for the curves of FluxHistory.band_flux_ratio (or any curve on a time or age grid), e.g.
+    the mean flux over the H. naledi interval; t may run either way (times or ages), t0 and t1 are on the same axis.
+
+    Args:
+        t (array_like): Grid of the curves, 1D, monotonic (increasing or decreasing).
+        curves (array_like): Values on t: shape (len(t),), or (..., len(t)) for many curves (e.g. realisations).
+        t0, t1 (float): Ends of the interval, on the axis of t (any order).
+        n_points (int, optional): Points of the trapezoidal average. Defaults to 2001.
+
+    Returns:
+        float or np.ndarray: The average, shape of curves without its last axis.
+
+    Raises:
+        ValueError: If the interval is empty or not inside the grid.
+    """
+    t = np.asarray(t, dtype=float)
+    curves = np.asarray(curves, dtype=float)
+    if t[0] > t[-1]:
+        t, curves = t[::-1], curves[..., ::-1]
+    lo, hi = sorted((float(t0), float(t1)))
+    if hi <= lo or lo < t[0] or hi > t[-1]:
+        raise ValueError(f"interval [{lo}, {hi}] must be non-empty and inside the grid [{t[0]}, {t[-1]}].")
+    grid = np.linspace(lo, hi, int(n_points))
+    flat = curves.reshape(-1, t.size)
+    values = np.array([np.trapezoid(np.interp(grid, t, c), grid) for c in flat]) / (hi - lo)
+    return values.reshape(curves.shape[:-1]) if curves.ndim > 1 else float(values[0])

@@ -8,7 +8,10 @@ Three kinds of template spec (FluxTemplate.get_or_build, FluxHistory in flux):
                 {"kind": "Baseline", "model": ("GlobalSplineFitBeta", None)}, {"kind": "Baseline", "flux": {...}}
   Analytical    a function f(E_gev, t_yr, **params) -> {nucleus: flux}, registered under a short name
                 (register_flux_model) and used as {"kind": "SN", "distance_pc": 100}, or passed directly as
-                {"kind": "Analytical", "function": f, ...}. Built in: "SN", "Egal"; list_flux_models() shows every
+                {"kind": "Analytical", "function": f, ...}. Built in: "SN" (Thomas & Yelland burst), "SNR_escape"
+                (remnant with energy-dependent escape, Bhadra et al. 2025), "SN_burst" (point burst with H and He, the
+                source of Evoli et al. 2021), "SN_sum" (many supernovae of one model, summed), "Egal";
+                list_flux_models() shows every
                 registered model with its parameters.
   'Tabulated'   arrays, one entry per nucleus (see _tabulated_data):
                 {"kind": "Tabulated", "name": ..., "time_yr": t[n_time],
@@ -18,8 +21,9 @@ Every flux is per nucleus, per GeV of total energy per nucleus, in cm^-2 s^-1 sr
 and before the geomagnetic cutoff, which is applied afterwards at the site's cutoff (_apply_cutoff, as crflux's
 nucleus_flux). Nuclei are named by mass group ('H', 'He', 'CNO', 'MgAlSi', 'Fe'), by nucleus ('O16', 'Fe56') or by
 CORSIKA id; each is split into its nucleons for MCEq (superposition: nucleon_spectra). Transient fluxes (events) are
-the excess over the baseline. Time grids are fixed per model (log-spaced; keys t_min_yr, t_max_yr, n_times; 'tcut' =
-t_max_yr): the detector refines its own time grid around the template times.
+the excess over the baseline. Time grids are set per model (log-spaced, or evenly spaced with t_spacing 'linear'; keys
+t_min_yr, t_max_yr, n_times, t_spacing; 'tcut' = t_max_yr) and can be changed in the spec: the detector refines its
+own time grid around the template times.
 
 A spec becomes, through _primary_source, a factory of PrimarySource objects (one per template time), which the
 solvers of flux turn into secondary fluxes.
@@ -33,7 +37,7 @@ import re
 
 import numpy as np
 
-from ._core import SECONDS_PER_YEAR, fragment_za
+from ._core import PROTON_MASS_MEV, SECONDS_PER_YEAR, fragment_za
 
 __all__ = ['list_flux_models', 'register_flux_model']
 
@@ -50,7 +54,10 @@ except ImportError:
 
 
 CM_PER_PC = 3.086e18
+CM_PER_KM = 1.0e5
 SPEED_OF_LIGHT_CM_S = 2.998e10
+ERG_PER_GEV = 1.602176634e-3
+NUCLEON_MASS_GEV = PROTON_MASS_MEV * 1e-3
 MASS_GROUP_IDS = {'H': 14, 'p': 14, 'proton': 14, 'He': 402, 'CNO': 1206, 'MgAlSi': 2814, 'Fe': 5626}
 DEFAULT_TIME_GRID = {'t_min_yr': 10.0, 't_max_yr': 1e6, 'n_times': 200}
 _CRFLUX_BASELINES = {'H3a': ('HillasGaisser2012', 'H3a'), 'H4a': ('HillasGaisser2012', 'H4a')}
@@ -88,7 +95,8 @@ def register_flux_model(name, time_grid=None):
 
     Args:
         name (str): The 'kind' of the specs.
-        time_grid (dict, optional): Default template times {'t_min_yr', 't_max_yr', 'n_times'} (log-spaced).
+        time_grid (dict, optional): Default template times {'t_min_yr', 't_max_yr', 'n_times'} (log-spaced; with
+            't_spacing': 'linear', evenly spaced).
             None for a steady flux (a baseline). Defaults to None.
     """
     def decorate(function):
@@ -117,24 +125,27 @@ def list_flux_models(verbose=True):
 
     Returns:
         dict: {name: {'function', 'time_grid' (None = steady), 'parameters' {name: default, None if required},
-        'description' (first sentence or clause of the docstring), 'doc' (the whole docstring)}}.
+        'required' [names without a default], 'description' (first sentence or clause of the docstring), 'doc' (the
+        whole docstring)}}.
     """
     out = {}
     for name, entry in _FLUX_MODELS.items():
         f = entry['function']
         text = ' '.join((inspect.getdoc(f) or '').split('\n\n')[0].split())
         first = re.split(r'(?<=[a-z0-9)])\. |: ', text, maxsplit=1)[0]
+        required = [p.name for p in list(inspect.signature(f).parameters.values())[2:] if p.default is p.empty
+                    and p.kind not in (p.VAR_KEYWORD, p.VAR_POSITIONAL)]
         out[name] = {'function': f, 'time_grid': entry['time_grid'], 'parameters': flux_model_parameters(name),
-                     'description': first, 'doc': inspect.getdoc(f) or ''}
+                     'required': required, 'description': first, 'doc': inspect.getdoc(f) or ''}
     if verbose:
         for name, info in out.items():
             grid = info['time_grid']
-            when = ("steady" if grid is None else
-                    f"times {grid['t_min_yr']:g}-{grid['t_max_yr']:g} yr ({grid['n_times']}, log)")
+            when = ("steady" if grid is None else f"times {grid['t_min_yr']:g}-{grid['t_max_yr']:g} yr "
+                                                  f"({grid['n_times']}, {grid.get('t_spacing', 'log')})")
             print(f'{{"kind": "{name}"}}  {info["function"].__name__}: {info["description"]}')
             print(f"    {when}")
             for p, default in info['parameters'].items():
-                print(f"    {p} = {'(required)' if default is None else repr(default)}")
+                print(f"    {p} = {'(required)' if p in info['required'] else repr(default)}")
     return out
 
 
@@ -154,12 +165,16 @@ def _check_parameters(function, params, label):
 
 
 def _time_grid(grid):
-    """Template times [yr] of a time grid {'t_min_yr', 't_max_yr', 'n_times'}: log-spaced. Called by
-    _function_source."""
+    """Template times [yr] of a time grid {'t_min_yr', 't_max_yr', 'n_times', optional 't_spacing'}: log-spaced, or
+    evenly spaced with 't_spacing': 'linear' (a template over a long stretch of time that changes throughout, as the
+    summed population of evoli_generator, flux). Called by _function_source."""
     t_min, t_max, n = float(grid['t_min_yr']), float(grid['t_max_yr']), int(grid['n_times'])
+    spacing = grid.get('t_spacing', 'log')
+    if spacing not in ('log', 'linear'):
+        raise ValueError(f"t_spacing must be 'log' or 'linear', got {spacing!r}.")
     if not 0 < t_min < t_max:
         raise ValueError(f"time grid needs 0 < t_min_yr < t_max_yr, got {t_min}, {t_max}.")
-    return np.geomspace(t_min, t_max, n)
+    return np.geomspace(t_min, t_max, n) if spacing == 'log' else np.linspace(t_min, t_max, n)
 
 
 class PrimarySource:
@@ -272,18 +287,175 @@ class _SourceAsCrflux(PrimaryFlux):
 
 
 # --- Built-in analytical models ---------------------------------------------------------------------------------------
+@functools.lru_cache(maxsize=None)
+def _power_law_energy_gev(index, e_cut_gev, e_min_gev):
+    """Integral of E * E^-index exp(-E / e_cut) dE from e_min_gev to infinity [GeV^2, per unit Q0 at 1 GeV]: the
+    energy of an SN spectrum per unit Q0. Called by thomas_yelland_sn when e_cr_erg is given."""
+    from scipy.integrate import quad
+    value, _ = quad(lambda u: np.exp(u) ** (2.0 - index) * np.exp(-np.exp(u) / e_cut_gev), np.log(e_min_gev),
+                    np.log(e_cut_gev) + 8.0, limit=400)
+    return value
+
+
 @register_flux_model("SN", time_grid={'t_min_yr': 10.0, 't_max_yr': 5e5, 'n_times': 250})
 def thomas_yelland_sn(E_gev, t_yr, distance_pc, q0_per_gev=3e52, index=2.2, e_cut_gev=1e6, d0_cm2_s=2e28,
-                      delta=1.0 / 3.0):
+                      delta=1.0 / 3.0, e0_gev=1.0, e_cr_erg=None, e_min_gev=1.0):
     """Nearby supernova, diffusive transport: Thomas & Yelland 2023, ApJ 950, 41, Sect. 2. Protons released at
-    once with Q(E) = Q0 (E / GeV)^-index exp(-E / E_c), D = D0 (E / GeV)^delta, n = Q / (pi^3/2 r_diff^3)
-    exp(-r^2 / r_diff^2) with r_diff = sqrt(4 D t), I = c n / 4 pi. Defaults are the paper's."""
+    once with Q(E) = Q0 (E / GeV)^-index exp(-E / E_c), D = D0 (E / e0_gev)^delta, n = Q / (pi^3/2 r_diff^3)
+    exp(-r^2 / r_diff^2) with r_diff = sqrt(4 D t), I = c n / 4 pi. Defaults are the paper's (Q0 3e52 / GeV, i.e.
+    2.2e50 erg above 1 GeV; their 2.5e50 erg is 10 % of a 2.5e51 erg explosion), made for 10-100 pc.
+
+    e_cr_erg, when given, sets the energy in cosmic rays above e_min_gev [erg] and replaces q0_per_gev, so that a change
+    of index or cutoff keeps the energy budget (examples: Thomas & Yelland 2.5e50 erg; Bouyahiaoui et al. 2019, JCAP
+    01, 046, fit 4.5e49 erg for Vela). e0_gev is the reference energy of D (Bhadra et al. 2025 use 1e28 cm^2/s at
+    3 GeV with delta 0.54 for nearby remnants)."""
     E = np.asarray(E_gev, dtype=float)
-    D = d0_cm2_s * E ** delta
+    if e_cr_erg is not None:
+        q0_per_gev = e_cr_erg / ERG_PER_GEV / _power_law_energy_gev(float(index), float(e_cut_gev), float(e_min_gev))
+    D = d0_cm2_s * (E / e0_gev) ** delta
     r_diff = np.sqrt(4 * D * t_yr * SECONDS_PER_YEAR)
     n = (q0_per_gev * E ** -index * np.exp(-E / e_cut_gev) / (np.pi ** 1.5 * r_diff ** 3)
          * np.exp(-(distance_pc * CM_PER_PC) ** 2 / r_diff ** 2))
     return {'H': SPEED_OF_LIGHT_CM_S / (4 * np.pi) * n}
+
+
+# Escape-limited remnant (SNR_escape): energy fractions and indices of Bhadra et al. 2025 (ApJ 989, 74), Table 2,
+# fitted to AMS-02, CALET and DAMPE with all nearby remnants sharing them. name: (Z, A, index, fraction of e_sn_erg).
+SNR_ESCAPE_NUCLEI = {'H': (1, 1, 2.34, 0.25), 'He': (2, 4, 2.28, 0.031)}
+
+
+@functools.lru_cache(maxsize=None)
+def _momentum_spectrum_energy_gev(index, mass_gev, r_cut_gv, charge):
+    """Kinetic energy of the spectrum dN/dE = p^-(index+1) E exp(-R / r_cut) over all momenta [GeV^2, per unit
+    normalisation; p, E in GeV, E total]. Called by snr_escape to normalise each nucleus to its energy fraction."""
+    from scipy.integrate import quad
+
+    def integrand(u):
+        p = np.exp(u)
+        E = np.hypot(p, mass_gev)
+        # dN/dE dE = dN/dE (p / E) dp; times kinetic energy; times p for d(ln p)
+        return p ** -(index + 1.0) * E * np.exp(-p / charge / r_cut_gv) * (p / E) * (E - mass_gev) * p
+    value, _ = quad(integrand, np.log(1e-4), np.log(r_cut_gv * charge) + 8.0, limit=400)
+    return value
+
+
+@register_flux_model("SNR_escape", time_grid={'t_min_yr': 10.0, 't_max_yr': 1e6, 'n_times': 300})
+def snr_escape(E_gev, t_yr, distance_pc, e_sn_erg=1e51, nuclei=None, rho_max_gv=1e6, r_cut_gv=1e6, t_sed_yr=500.,
+               escape_index=2.4, t_esc_max_yr=1e5, shock_velocity_km_s=1e4, d0_cm2_s=1e28, rigidity0_gv=3.0,
+               delta=0.54):
+    """Nearby supernova remnant with energy-dependent escape: Thoudam & Hoerandel 2012 (MNRAS 421, 1209), as in
+    Bhadra, Thoudam, Nath & Sharma 2025 (ApJ 989, 74), Sect. 2; defaults are theirs. Particles of rigidity R leave
+    the remnant at T_esc(R) = min(t_sed (R / rho_max)^(-1 / escape_index), t_esc_max) from a shell of radius
+    R_esc = 2.5 v0 t_sed [(T_esc / t_sed)^0.4 - 0.6] (Sedov; v0 T_esc before t_sed), then diffuse with
+    D = D0 beta (R / rigidity0)^delta; the density at distance r and time t > T_esc is
+        n = Q / (4 pi^(3/2) R_esc r r_d) [exp(-(r - R_esc)^2 / r_d^2) - exp(-(r + R_esc)^2 / r_d^2)],
+    r_d^2 = 4 D (t - T_esc), which is the point burst for R_esc -> 0. Each nucleus has dN/dE = k p^-(index+1) E
+    exp(-R / r_cut) (a power law in momentum), k set so that its kinetic energy is its fraction of e_sn_erg.
+
+    Args (besides E_gev, t_yr): distance_pc; e_sn_erg (explosion energy); nuclei ({name: (Z, A, index, fraction)};
+    None: SNR_ESCAPE_NUCLEI, protons and helium); rho_max_gv (escape rigidity scale, 1 PV); r_cut_gv (cutoff of the
+    spectrum); t_sed_yr, escape_index, t_esc_max_yr, shock_velocity_km_s (escape); d0_cm2_s, rigidity0_gv, delta
+    (diffusion near the source: Bhadra et al. take it slower than the galactic average, 1e28 cm^2/s at 3 GV, 0.54,
+    to reproduce the DAMPE/CALET bump with Vela)."""
+    E = np.asarray(E_gev, dtype=float)
+    nuclei = SNR_ESCAPE_NUCLEI if nuclei is None else nuclei
+    r = distance_pc * CM_PER_PC
+    t_sed_s = t_sed_yr * SECONDS_PER_YEAR
+    out = {}
+    for name, (Z, A, index, fraction) in nuclei.items():
+        mass = A * NUCLEON_MASS_GEV
+        p = np.sqrt(np.clip(E ** 2 - mass ** 2, 0., None))
+        R = p / Z
+        beta = np.divide(p, E, out=np.zeros_like(E), where=E > 0)
+        k = fraction * e_sn_erg / ERG_PER_GEV / _momentum_spectrum_energy_gev(float(index), mass, float(r_cut_gv), Z)
+        q = k * np.where(p > 0, p, np.inf) ** -(index + 1.0) * E * np.exp(-R / r_cut_gv)
+        with np.errstate(divide='ignore', over='ignore'):
+            t_esc_yr = np.minimum(t_sed_yr * (np.where(R > 0, R, np.inf) / rho_max_gv) ** (-1.0 / escape_index),
+                                  t_esc_max_yr)
+        t_esc_s = t_esc_yr * SECONDS_PER_YEAR
+        v0 = shock_velocity_km_s * CM_PER_KM
+        r_esc = np.where(t_esc_s >= t_sed_s,
+                         2.5 * v0 * t_sed_s * ((t_esc_s / t_sed_s) ** 0.4 - 0.6), v0 * t_esc_s)
+        dt = np.clip(t_yr * SECONDS_PER_YEAR - t_esc_s, 0., None)
+        D = d0_cm2_s * beta * (np.where(R > 0, R, 1.0) / rigidity0_gv) ** delta
+        r_d = np.sqrt(4.0 * D * dt)
+        with np.errstate(divide='ignore', invalid='ignore', over='ignore'):
+            # exp(-(r-a)^2/r_d^2) - exp(-(r+a)^2/r_d^2), written with expm1: no cancellation for a << r_d
+            shell = -np.exp(-(r - r_esc) ** 2 / r_d ** 2) * np.expm1(-4.0 * r_esc * r / r_d ** 2) \
+                / (4.0 * np.pi ** 1.5 * r_esc * r * r_d)
+        n = np.where((dt > 0) & (p > 0), q * np.nan_to_num(shell, nan=0., posinf=0.), 0.)
+        out[name] = SPEED_OF_LIGHT_CM_S / (4 * np.pi) * beta * n
+    return out
+
+
+@register_flux_model("SN_sum", time_grid={'t_min_yr': 10.0, 't_max_yr': 1e6, 'n_times': 200})
+def sn_sum(E_gev, t_yr, explosion_yr, distances_pc, model="SN_burst", model_params=None,
+           e_min_gev_per_nucleon=None):
+    """Sum of many supernovae of one registered model (default "SN_burst"), sharing its parameters: the summed
+    population of evoli_generator (flux), one template instead of one per supernova. Supernova i explodes at
+    explosion_yr[i] on the template's own time axis (years since the event's start) at distance distances_pc[i] and
+    adds model(E, t_yr - explosion_yr[i], distance_pc=distances_pc[i], **model_params) from then on.
+
+    The model is evaluated once per call for all the supernovae already exploded, with energies along the first axis
+    and supernovae along the second, so it must broadcast E_gev against t_yr and distance_pc (SN, SNR_escape and
+    SN_burst do).
+
+    Args (besides E_gev, t_yr): explosion_yr, distances_pc (sequences of equal length); model (registered name);
+    model_params (dict, parameters of the model other than distance_pc; None: its defaults); e_min_gev_per_nucleon
+    (kinetic energy per nucleon below which the sum is set to 0; None: no cut). The cut leaves out what these models
+    do not describe: near the rest mass their spectra and slow diffusion pile up particles that ionisation losses
+    and solar modulation, absent from them, would remove, and that the measured baseline does not hold either (so
+    that pinning, which compares the two from 1 GeV up, would fail on them)."""
+    function = _FLUX_MODELS[model]['function']
+    params = dict(model_params or {})
+    if 'distance_pc' in params:
+        raise ValueError("SN_sum: give the distances in distances_pc, not in model_params.")
+    explosion = np.asarray(explosion_yr, dtype=float)
+    distance = np.asarray(distances_pc, dtype=float)
+    if explosion.shape != distance.shape or explosion.ndim != 1 or explosion.size == 0:
+        raise ValueError("SN_sum: explosion_yr and distances_pc must be non-empty sequences of equal length.")
+    E = np.asarray(E_gev, dtype=float)
+    age = float(t_yr) - explosion
+    active = np.flatnonzero(age > 0)
+    # with none exploded yet, the first supernova at weight 0 still gives the model's nuclei (and zeros)
+    weight = 1.0 if active.size else 0.0
+    idx = active if active.size else np.array([0])
+    ages = np.where(age[idx] > 0, age[idx], 1.0)
+    values = function(E.reshape(-1, 1), ages[None, :], distance_pc=distance[idx][None, :], **params)
+    shape = (E.size, idx.size)
+    out = {}
+    for name, v in values.items():
+        v = np.nan_to_num(np.broadcast_to(np.asarray(v, dtype=float), shape), nan=0., posinf=0., neginf=0.)
+        total = weight * v.sum(axis=1).reshape(E.shape)
+        if e_min_gev_per_nucleon is not None:
+            A = charge_and_mass(nucleus_id(name))[1]
+            total = np.where(E >= A * (NUCLEON_MASS_GEV + e_min_gev_per_nucleon), total, 0.0)
+        out[name] = total
+    return out
+
+
+# Burst supernova (SN_burst): source spectra of Evoli et al. 2021 (PRD 104, 123029, Sect. III A: gamma_H 2.3,
+# gamma_He 2.25) with 10 % of a 1e51 erg explosion in cosmic rays, split between H and He in the ratio of Bhadra et
+# al.'s fractions (25 : 3.1). name: (Z, A, index, fraction of e_sn_erg).
+SN_BURST_NUCLEI = {'H': (1, 1, 2.3, 0.1 * 0.25 / 0.281), 'He': (2, 4, 2.25, 0.1 * 0.031 / 0.281)}
+
+
+@register_flux_model("SN_burst", time_grid={'t_min_yr': 10.0, 't_max_yr': 1e6, 'n_times': 300})
+def sn_burst(E_gev, t_yr, distance_pc, e_sn_erg=1e51, nuclei=None, r_cut_gv=7e6, d0_cm2_s=1.55e28, rigidity0_gv=3.0,
+             delta=0.54):
+    """Supernova releasing its cosmic rays at once from a point, then isotropic diffusion: the source of the
+    population studies of Evoli et al. 2021 (PRD 104, 123029, Sect. II), who find that injection spread over the
+    remnant's active phase does not change the flux appreciably. Computed as snr_escape with the escape reduced to a
+    point burst (escape after 1e-3 yr, from a shell of ~1e-5 pc), so the spectra, nuclei and diffusion are those of
+    snr_escape: each nucleus dN/dE = k p^-(index+1) E exp(-R / r_cut), its kinetic energy the given fraction of
+    e_sn_erg; D = D0 beta (R / rigidity0)^delta.
+
+    Defaults: SN_BURST_NUCLEI (10 % of the explosion in cosmic rays, Evoli et al.'s indices), their 7 PV cutoff,
+    and the Galactic diffusion of Bhadra et al. 2025 (ApJ 989, 74, Sect. 2.3: 1.55e28 cm^2/s at 3 GV, delta 0.54,
+    without their break above 200 GeV/n). Used by evoli_generator (flux) for every supernova of the population."""
+    return snr_escape(E_gev, t_yr, distance_pc, e_sn_erg=e_sn_erg,
+                      nuclei=SN_BURST_NUCLEI if nuclei is None else nuclei, r_cut_gv=r_cut_gv, t_esc_max_yr=1e-3,
+                      d0_cm2_s=d0_cm2_s, rigidity0_gv=rigidity0_gv, delta=delta)
 
 
 # Hillas-Gaisser H3a population 3 (a [m^-2 s^-1 sr^-1 GeV^gamma], gamma, Z), as in crflux
@@ -577,7 +749,7 @@ def _function_source(function, params, label, grid_default):
     has no default grid and none is given. Called by _analytical_source and for the registered models."""
     if 'tcut' in params:
         params.setdefault('t_max_yr', params.pop('tcut'))
-    grid = {k: params.pop(k) for k in ('t_min_yr', 't_max_yr', 'n_times') if k in params}
+    grid = {k: params.pop(k) for k in ('t_min_yr', 't_max_yr', 'n_times', 't_spacing') if k in params}
     physics = _check_parameters(function, params, label)
     label = f"{label}_{_spec_hash({'function': function, **physics, **grid})}"
     if grid_default is None and not grid:

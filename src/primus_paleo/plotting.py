@@ -4,7 +4,8 @@ a Paleodetector.
 Spectra split into components (track groups by default; nuclides, species or sources with keys=...):
 plot_track_groups. History: plot_flux_history (a FluxHistory against time: events, excursions) and
 plot_exposure_timeline (a detector's overburden and flux over its exposure, with the exposure windows), to check
-the timing of a scenario before integrating. Diagnostics of the inputs of a detector: interaction_profiles
+the timing of a scenario before integrating; plot_flux_ensemble (many histories at once, e.g. the curves of
+FluxHistory.band_flux_ratio: single histories as lines, sets of realisations as bands), to compare scenarios. Diagnostics of the inputs of a detector: interaction_profiles
 (interaction depth profiles of its StdRock depth tables) and plot_secondary_production (where and by whom the
 atmospheric secondaries are made).
 
@@ -51,7 +52,8 @@ from ._core import (MUON_SPECIES, SECONDARY_SOURCES, TOTAL_ALL_FRAGMENTS, TOTAL_
                     _depth_cdf_rows)
 
 __all__ = ['plot_track_groups', 'group_colors', 'GROUP_LABELS', 'GROUP_SHADES', 'DEFAULT_COLORMAPS', 'LOGX_SPAN',
-           'plot_flux_history', 'plot_exposure_timeline', 'interaction_profiles', 'plot_secondary_production']
+           'plot_flux_history', 'plot_exposure_timeline', 'plot_flux_ensemble', 'interaction_profiles',
+           'plot_secondary_production']
 
 # Labels, shades (position in the colour map, 1 = darkest end of a sequential map) and line styles of the track
 # groups and totals. Other keys get their own name as label, evenly spaced shades and cycling line styles.
@@ -544,6 +546,133 @@ def plot_exposure_timeline(detector, flux_history=None, windows=None, species='m
                         fontsize=9)
     fig.tight_layout()
     return fig, (ax_ob, ax_fl)
+
+
+# Default colours of plot_flux_ensemble: single histories, then sets of realisations (matplotlib cycle names)
+ENSEMBLE_CURVE_COLORS = ('C0', 'C3', 'C1', 'C4', 'C5')
+ENSEMBLE_GROUP_COLORS = ('C2', 'C9', 'C6', 'C8')
+
+
+def _ensemble_band(values, band):
+    """Lower and upper edges of a group's band, over its realisations (axis 0): min and max for band='minmax', else
+    the percentiles band = (lo, hi). Called by plot_flux_ensemble."""
+    if isinstance(band, str):
+        if band != 'minmax':
+            raise ValueError(f"band must be 'minmax' or (lo, hi) percentiles, got {band!r}.")
+        return values.min(axis=0), values.max(axis=0)
+    lo, hi = band
+    return np.percentile(values, lo, axis=0), np.percentile(values, hi, axis=0)
+
+
+def plot_flux_ensemble(x, panels, curves=None, groups=None, colors=None, band='minmax', intervals=None, y_max=None,
+                       reference=1.0, xlabel='Age [kyr before present]', ylabel="flux / today's",
+                       reverse_x=True, axes=None, legend=True):
+    """Many flux histories against time, one panel per quantity: single histories as lines, sets of realisations
+    (e.g. the draws of flux.evoli_generator) as a band with their median.
+
+    Draws curves already computed, not FluxHistory objects: typically FluxHistory.band_flux_ratio of each history
+    (one panel per band), but any ratio on a common grid works (track rates of a detector, another site). Each label
+    keeps one colour in every panel; a group whose realisations exceed y_max is clipped there and its highest value
+    written in the panel.
+
+    Args:
+        x (array_like): Common grid of all curves (n_t,), ages or times [kyr].
+        panels (dict): {key: title} of the panels, top to bottom; the keys index the data of every label.
+        curves (dict, optional): {label: {panel key: values (n_t,)}}: single histories, drawn as lines. Defaults to
+            None.
+        groups (dict, optional): {label: {panel key: values (n_realisations, n_t)}}: sets of realisations, drawn as
+            a band (see band) with their median as a thin line. Defaults to None.
+        colors (dict, optional): {label: colour}; labels left out take ENSEMBLE_CURVE_COLORS (curves) and
+            ENSEMBLE_GROUP_COLORS (groups) in order. Defaults to None.
+        band (str or tuple, optional): Width of a group's band: 'minmax' (all realisations) or (lo, hi) percentiles,
+            e.g. (16, 84). Defaults to 'minmax'.
+        intervals (list, optional): (x0, x1, label) of intervals to mark (dashed lines at both ends, the label at the
+            bottom of the last panel), e.g. [(236, 335, 'H. naledi')]. Defaults to None.
+        y_max (float or dict, optional): Upper limit of the panels, one for all or {panel key: limit}; applied only
+            to a panel whose data go above it. Defaults to None (matplotlib's).
+        reference (float or None, optional): Value marked by a horizontal line (1 = today's flux). Defaults to 1.
+        xlabel, ylabel (str, optional): Axis labels (ylabel on every panel). Defaults to ages and the flux ratio.
+        reverse_x (bool, optional): Draw x decreasing to the right (ages: past on the left). Defaults to True.
+        axes (list of Axes, optional): One Axes per panel to draw into (e.g. from a larger gridspec, with other
+            panels beside); defaults to None (a new figure, panels stacked with a shared x axis).
+        legend (bool, optional): Legend in the first panel. Defaults to True.
+
+    Returns:
+        tuple: (fig, list of Axes, one per panel).
+
+    Raises:
+        ValueError: If neither curves nor groups is given, a label lacks a panel key, its values do not match x, axes
+            has the wrong length, or band is unknown.
+    """
+    import matplotlib.pyplot as plt
+    x = np.asarray(x, dtype=float)
+    curves, groups = dict(curves or {}), dict(groups or {})
+    if not curves and not groups:
+        raise ValueError("give curves, groups or both.")
+    keys = list(panels)
+    for kind, data, ndim in (('curve', curves, 1), ('group', groups, 2)):
+        for label, d in data.items():
+            missing = [k for k in keys if k not in d]
+            if missing:
+                raise ValueError(f"{kind} {label!r} has no {missing}.")
+            for k in keys:
+                v = np.asarray(d[k])
+                if v.ndim != ndim or v.shape[-1] != x.size:
+                    raise ValueError(f"{kind} {label!r}, {k!r}: shape {v.shape}, expected "
+                                     f"{'(n_t,)' if ndim == 1 else '(n_realisations, n_t)'} with n_t = {x.size}.")
+    colors = dict(colors or {})
+    for pool, labels in ((ENSEMBLE_CURVE_COLORS, curves), (ENSEMBLE_GROUP_COLORS, groups)):
+        free = [c for c in pool if c not in colors.values()]
+        for label in labels:
+            if label not in colors:
+                colors[label] = free.pop(0) if free else None
+    if axes is None:
+        fig, axes = plt.subplots(len(keys), 1, figsize=(9, 3.2 * len(keys)), sharex=True, squeeze=False)
+        axes = list(axes[:, 0])
+    else:
+        axes = list(axes)
+        if len(axes) != len(keys):
+            raise ValueError(f"axes has {len(axes)} Axes for {len(keys)} panels.")
+        fig = axes[0].figure
+    limits = y_max if isinstance(y_max, dict) else {k: y_max for k in keys}
+    band_note = 'range' if isinstance(band, str) else f'{band[0]:g}-{band[1]:g} %'
+
+    for ax, key in zip(axes, keys):
+        for label, d in groups.items():
+            values = np.asarray(d[key], dtype=float)
+            lo, hi = _ensemble_band(values, band)
+            ax.fill_between(x, lo, hi, color=colors[label], alpha=0.25, linewidth=0,
+                            label=f"{label} ({band_note} of {len(values)})")
+            ax.plot(x, np.median(values, axis=0), color=colors[label], linewidth=0.7)
+        for label, d in curves.items():
+            ax.plot(x, np.asarray(d[key], dtype=float), color=colors[label], linewidth=1.0, label=label)
+        limit = limits.get(key)
+        if limit is not None:
+            tops = {label: float(np.max(d[key])) for data in (groups, curves) for label, d in data.items()}
+            over = {label: top for label, top in tops.items() if top > limit}
+            if over:
+                ax.set_ylim(None, limit)
+                label, top = max(over.items(), key=lambda item: item[1])
+                ax.annotate(f"{label}: up to x{top:.1f} (clipped)", (0.99, 0.96), xycoords='axes fraction',
+                            ha='right', va='top', fontsize='x-small', color=colors[label])
+        if reference is not None:
+            ax.axhline(reference, color='grey', linewidth=0.8)
+        for x0, x1, _ in intervals or ():
+            for edge in (x0, x1):
+                ax.axvline(edge, color='darkgoldenrod', linewidth=0.8, linestyle='--')
+        ax.set_ylabel(ylabel)
+        ax.set_title(panels[key], fontsize='small', loc='left')
+    for x0, x1, name in intervals or ():
+        if name:
+            axes[-1].annotate(name, (0.5 * (x0 + x1), 0.03), xycoords=('data', 'axes fraction'), ha='center',
+                              fontsize='x-small', color='darkgoldenrod')
+    axes[-1].set_xlim((x.max(), x.min()) if reverse_x else (x.min(), x.max()))
+    axes[-1].set_xlabel(xlabel)
+    for ax in axes[:-1]:
+        ax.tick_params(labelbottom=False)
+    if legend:
+        axes[0].legend(fontsize='x-small', frameon=False, loc='upper left', ncol=2)
+    return fig, axes
 
 
 # --- Diagnostics of a Paleodetector ----------------------------------------------------------------------------------
