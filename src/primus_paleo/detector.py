@@ -98,6 +98,36 @@ def _cache_put(key, value):
         _FILE_CACHE_SIZE[0] -= _nbytes(old)
 
 
+# Largest number of times computed at once by the time-dependent cosmic-ray sources (integrate_particle_signal_spectrum
+# and the secondary species, hence integrate_all_particles): a longer exposure grid is split into chunks of at most
+# this many points, each starting at the last point of the one before, and the time integrals of the chunks are summed
+# (_time_integrated_densities). The trapezoid over the whole grid is the sum of the trapezoids over the chunks, so the
+# counts are the same up to the order of the additions. Memory grows linearly with it, mostly through the source of the
+# secondary cascade, 8 * n_times * N_C * SECONDARY_WINDOW_BINS * K bytes (about 0.9 GB at 250 times with 50 directions,
+# 50 window bins and K ~ 185 product cells), held by the worker of the secondary species while the four primary workers
+# run beside it. The default of each detector is its attribute time_chunk_points; None computes every time at once.
+TIME_CHUNK_POINTS = 250
+
+
+def _time_chunks(t_kyr, max_points):
+    """Consecutive pieces of a time grid with at most max_points points each, every piece starting at the last point
+    of the one before, so that the trapezoid over the grid is the sum of the trapezoids over the pieces. Called by
+    Paleodetector._time_integrated_densities.
+
+    Args:
+        t_kyr (np.ndarray): Sorted times [kyr].
+        max_points (int or None): Largest piece (at least 2); None for the whole grid as one piece.
+
+    Returns:
+        list[np.ndarray]: The pieces.
+    """
+    t_kyr = np.asarray(t_kyr, dtype=float)
+    if max_points is None or t_kyr.size <= max_points:
+        return [t_kyr]
+    step = max(int(max_points), 2) - 1
+    return [t_kyr[i:i + step + 1] for i in range(0, t_kyr.size - 1, step)]
+
+
 def clear_geant4_file_cache():
     """Empties the process-wide cache of Geant4 file contents (e.g. to free memory)."""
     _FILE_CACHE.clear()
@@ -395,6 +425,8 @@ class Paleodetector:
         track_groups (dict): Z thresholds of the track groups (set_track_groups).
         sf_neutron_spectrum, alpha_n_spectrum (callable): Radiogenic neutron emission spectra [per g per s per GeV].
         verbose (int): 0 silent, 1 warnings and summaries (default), 2 progress details (see _log).
+        time_chunk_points (int or None): Largest number of times computed at once by the time-dependent cosmic-ray
+            sources (default TIME_CHUNK_POINTS; lower it if memory runs out, None for no chunks).
     """
 
     def __init__(self, mineral_config, total_age_kyr, overburden_history=None, flux_history=None, data_dir=None):
@@ -424,6 +456,7 @@ class Paleodetector:
         self.data_path = config.data_path(data_dir)
 
         self.verbose = 1
+        self.time_chunk_points = TIME_CHUNK_POINTS
 
         self.track_groups = None
         self.set_track_groups()
@@ -2023,8 +2056,7 @@ class Paleodetector:
 
         total = sum(n_recoils(f) for f in fragments)
         shares = ", ".join(f"{f} {100 * n_recoils(f) / total:.2g}%" if total > 0 else f for f in new)
-        print(f"Warning: {self.name}/Range has no table for {shares} of the {label} recoils; skipped "
-              f"(export_all_stopping_powers exports only the isotopes known to mendeleev).")
+        print(f"Warning: {self.name}/Range has no table for {shares} of the {label} recoils; skipped.")
 
 
     def _recoils_to_track_density(self, spectra, x_grid, label):
@@ -2074,7 +2106,7 @@ class Paleodetector:
         """Density of the observable for each recoiling fragment, the second step of every source.
 
         tracks: _recoils_to_track_density (one track per recoil). recoil_energy: the recoil spectrum per MeV, on its own
-        grid RECOIL_ENERGY_BINS_MEV. Called by _recoils_to_counts and integrate_radiogenic.
+        grid RECOIL_ENERGY_BINS_MEV. Called by _recoils_to_counts, _time_integrated_densities and integrate_radiogenic.
 
         Args:
             spectra (dict): Recoil spectra (_recoil_spectra).
@@ -2169,17 +2201,65 @@ class Paleodetector:
         Returns:
             np.ndarray or dict: Counts per mg in each bin of x_bins.
         """
-        counts = {}
-        for key, d in density.items():
-            accumulated = d * self.total_age_kyr if t_kyr is None else np.trapezoid(d, t_kyr, axis=0)
-            counts[key] = _rebin_density(accumulated, grid, x_bins)
+        accumulated = {key: d * self.total_age_kyr if t_kyr is None else np.trapezoid(d, t_kyr, axis=0)
+                       for key, d in density.items()}
+        return self._accumulated_to_counts(accumulated, grid, x_bins, nucleus, label, group)
+
+
+    def _accumulated_to_counts(self, accumulated, grid, x_bins, nucleus, label, group=None):
+        """Counts per mg in the output bins from densities already integrated over time: rebinned to x_bins
+        (_rebin_density), the sums and groups added (_with_track_sums), nucleus selected (_select_nucleus).
+
+        Called by _density_to_counts (one time grid) and by integrate_particle_signal_spectrum and
+        _integrate_secondary_species (time grid in chunks, _time_integrated_densities).
+
+        Args:
+            accumulated (dict): {key: density integrated over time, on grid}, shape (n_grid,).
+            grid, x_bins, nucleus, label, group: See _density_to_counts.
+
+        Returns:
+            np.ndarray or dict: Counts per mg in each bin of x_bins.
+        """
+        counts = {key: _rebin_density(a, grid, x_bins) for key, a in accumulated.items()}
         return self._select_nucleus(self._with_track_sums(counts, len(x_bins) - 1, group), nucleus, label)
+
+
+    def _time_integrated_densities(self, recoils_of_times, t_kyr_array, observable, grid):
+        """Densities of the observable integrated over a time grid, computed in chunks of at most time_chunk_points
+        times (_time_chunks): the recoils of each chunk are turned into densities (_recoil_density), integrated over
+        the chunk (trapezoid) and summed, so that only one chunk is ever held in memory. Equal to the trapezoid over
+        the whole grid up to the order of the additions.
+
+        Called by integrate_particle_signal_spectrum (one primary species) and _integrate_secondary_species (every
+        secondary species from one cascade per chunk).
+
+        Args:
+            recoils_of_times (callable): f(t_kyr) -> {label: recoil spectra (_recoil_spectra) on those times}.
+            t_kyr_array (np.ndarray): Local times of the exposure window [kyr] (_window_grid).
+            observable (str): 'tracks' or 'recoil_energy'.
+            grid (np.ndarray): Fine grid of the observable (from _output_axes).
+
+        Returns:
+            dict: {label: {key: density integrated over time, on grid}}.
+        """
+        chunks = _time_chunks(t_kyr_array, self.time_chunk_points)
+        if len(chunks) > 1:
+            self._log(f"Time grid of {len(t_kyr_array)} points computed in {len(chunks)} chunks "
+                      f"(time_chunk_points = {self.time_chunk_points}).", level=2)
+        out = {}
+        for t_chunk in chunks:
+            for label, spectra in recoils_of_times(t_chunk).items():
+                density = self._recoil_density(spectra, observable, grid, label)
+                accumulated = out.setdefault(label, {})
+                for key, d in density.items():
+                    _accumulate_into(accumulated, key, np.trapezoid(d, spectra['t_kyr'], axis=0))
+        return out
 
 
     def _recoils_to_counts(self, spectra, observable, x_bins, grid, nucleus, label):
         """Recoil spectra -> counts per mg in the output bins (_recoil_density, then _density_to_counts).
 
-        Called by integrate_particle_signal_spectrum, _integrate_secondary_species and integrate_atmospheric_neutrinos.
+        Called by integrate_atmospheric_neutrinos (the cosmic-ray paths go through _time_integrated_densities).
         """
         density = self._recoil_density(spectra, observable, grid, label)
         return self._density_to_counts(density, grid, x_bins, spectra['t_kyr'], nucleus, label)
@@ -2195,7 +2275,8 @@ class Paleodetector:
         window.
 
         The recoils are computed on the time grid of the window (_window_grid; _primary_recoils, or
-        _integrate_secondary_species for a secondary species) and turned into counts by _recoils_to_counts. Called by
+        _integrate_secondary_species for a secondary species), in chunks of at most time_chunk_points times whose
+        time integrals are summed (_time_integrated_densities), and turned into counts (_accumulated_to_counts). Called by
         integrate_all_particles (one worker per primary species), which is the usual entry point.
 
         Args:
@@ -2234,8 +2315,10 @@ class Paleodetector:
             )[species]
 
         t_kyr_array = self._window_grid(self._exposure_window(exposure_window_kyr))
-        spectra = self._primary_recoils(t_kyr_array, energy_bins_gev, total_simulated_particles, species)
-        return x_bins, self._recoils_to_counts(spectra, observable, x_bins, grid, nucleus, species)
+        accumulated = self._time_integrated_densities(
+            lambda t: {species: self._primary_recoils(t, energy_bins_gev, total_simulated_particles, species)},
+            t_kyr_array, observable, grid)[species]
+        return x_bins, self._accumulated_to_counts(accumulated, grid, x_bins, nucleus, species)
 
 
     def _integrate_secondary_species(
@@ -2264,23 +2347,35 @@ class Paleodetector:
         energy_bins_gev = dict(energy_bins_gev or {})
         bins, windows = self._secondary_grids({DERIVED_SPECIES[s]: energy_bins_gev.get(s) for s in secondary_species})
         t_kyr_array = self._window_grid(self._exposure_window(exposure_window_kyr))
-        recoils = self._secondary_recoils(t_kyr_array, bins, total_simulated_particles, energy_windows=windows)
-        return {s: self._recoils_to_counts(recoils[DERIVED_SPECIES[s]], observable, x_bins, grid, nucleus, s)
-                for s in secondary_species}
+
+        def recoils_of_times(t):
+            """Recoils of every requested secondary species at times t, from one solve of the cascade."""
+            recoils = self._secondary_recoils(t, bins, total_simulated_particles, energy_windows=windows)
+            return {s: recoils[DERIVED_SPECIES[s]] for s in secondary_species}
+
+        accumulated = self._time_integrated_densities(recoils_of_times, t_kyr_array, observable, grid)
+        return {s: self._accumulated_to_counts(accumulated[s], grid, x_bins, nucleus, s) for s in secondary_species}
 
 
     def integrate_all_particles(
         self,  x_bins=None, e_range=None,
         exposure_window_kyr=None,
         total_simulated_particles=1e4, species_list=None, nucleus=DEFAULT_TRACK_SUM,
-        flux_history=None, observable=OBSERVABLE_TRACKS,
+        flux_history=None, observable=OBSERVABLE_TRACKS, n_workers=None,
     ):
         """Track counts (or recoil counts per recoil-energy bin) from several cosmic-ray species, computed in
         parallel.
 
-        One worker process (_species_worker) per primary species, running integrate_particle_signal_spectrum, and one
-        for all the secondary species together (_integrate_secondary_species: one solve of the cascade). The workers
-        start with this process's Geant4 file cache and send back what they read, which is merged into it.
+        One task (_species_worker) per primary species, running integrate_particle_signal_spectrum, and one for all the
+        secondary species together (_integrate_secondary_species: one solve of the cascade), run by n_workers worker
+        processes. The workers start with this process's Geant4 file cache and send back what they read, which is
+        merged into it.
+
+        Each task sends the worker a copy of the detector, flux history included, with every template and cutoff
+        variant it has built: with many events and the site's cutoff history that is several GB per worker (the
+        templates of the 11 remnants of a supernova catalogue with the Gao et al. 2022 cutoff: ~4 GB, mostly zenith
+        shapes). n_workers=1 runs the tasks one after the other in this process instead, with no copies and the same
+        results.
 
         Args:
             x_bins (np.ndarray, optional): Output track-length bin edges [nm].
@@ -2298,6 +2393,8 @@ class Paleodetector:
             flux_history (FluxHistory, optional): Flux history to set for the integration. Defaults to None
             observable (str, optional): 'tracks' or 'recoil_energy' (x_bins then in MeV, default
                 RECOIL_ENERGY_BINS_MEV; see integrate_particle_signal_spectrum). Defaults to 'tracks'.
+            n_workers (int, optional): Worker processes; 1 runs every task in this process (for flux histories too
+                large to copy, see above). Defaults to None (one per task, at most os.cpu_count()).
 
         Returns:
             tuple[np.ndarray, dict]: x_bins, and tracks (or recoils) per mg in each bin for each
@@ -2331,9 +2428,14 @@ class Paleodetector:
             tasks.append((self, dict(shared_kwargs, secondary_species=secondaries,
                                      energy_bins_gev={s: edges[s] for s in secondaries})))
 
-        tasks = [(task_self, dict(kwargs, _file_cache=dict(_FILE_CACHE))) for task_self, kwargs in tasks]
-        with Pool(processes=min(len(tasks), os.cpu_count() or 1)) as pool:
-            results = list(tqdm(pool.imap(_species_worker, tasks), total=len(tasks)))
+        n_workers = (min(len(tasks), os.cpu_count() or 1) if n_workers is None
+                     else max(1, min(int(n_workers), len(tasks))))
+        if n_workers == 1:
+            results = [_species_worker(task) for task in tqdm(tasks)]
+        else:
+            tasks = [(task_self, dict(kwargs, _file_cache=dict(_FILE_CACHE))) for task_self, kwargs in tasks]
+            with Pool(processes=n_workers) as pool:
+                results = list(tqdm(pool.imap(_species_worker, tasks), total=len(tasks)))
         for _, new_entries in results:
             for key, value in new_entries.items():
                 _cache_put(key, value)
@@ -2820,7 +2922,8 @@ class Paleodetector:
 
 
 def _species_worker(self_and_args):
-    """Pool worker of integrate_all_particles: computes the track counts of one task.
+    """Worker of integrate_all_particles (in a Pool process, or in the calling process with n_workers=1): computes
+    the track counts of one task.
 
     Args:
         self_and_args (tuple): (Paleodetector instance, keyword arguments of integrate_particle_signal_spectrum
